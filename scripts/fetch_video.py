@@ -363,6 +363,28 @@ def load_state(state_path: Path) -> dict[str, Any]:
     return {}
 
 
+def _diagnose_bot_visibility(token: str, chat_id: str) -> str:
+    """Check chat type and whether the bot is an admin in the group."""
+    try:
+        chat = _bot_api(token, "getChat", {"chat_id": chat_id})
+        chat_type = chat.get("type", "unknown")
+        if chat_type in {"group", "supergroup"}:
+            me = _bot_api(token, "getMe")
+            bot_id = me.get("id")
+            if bot_id:
+                member = _bot_api(token, "getChatMember", {"chat_id": chat_id, "user_id": bot_id})
+                status = member.get("status", "unknown")
+                if status not in {"administrator", "creator"}:
+                    return (
+                        f"Bot status in this {chat_type} is '{status}' (NOT Admin). "
+                        "Telegram hides uploaded videos from non-admin bots! "
+                        "Promote the Bot to Group Admin, then re-send or Pin the video."
+                    )
+        return f"Chat type='{chat_type}'."
+    except Exception as exc:
+        return f"Permission check note: {exc}"
+
+
 def fetch_video_and_settings(
     output_path: Path,
     meta_path: Path,
@@ -384,6 +406,16 @@ def fetch_video_and_settings(
     messages, max_uid = _fetch_updates_and_pinned(token, chat_id, offset)
     resolved = parse_telegram_commands(messages, initial_state=state)
 
+    settings = resolved["settings"]
+    selected = resolved["selected_video"]
+
+    if not selected and not settings.get("paused"):
+        diag = _diagnose_bot_visibility(token, chat_id)
+        raise RuntimeError(
+            f"No MP4 video or video link found in Telegram chat. {diag} "
+            "After making the Bot Admin, re-send an MP4 video (<=20 MB) or Google Drive link (or Pin it)."
+        )
+
     new_state = {
         "last_update_id": max_uid if max_uid is not None else last_uid,
         "videos": resolved["videos"],
@@ -392,9 +424,6 @@ def fetch_video_and_settings(
         "settings": resolved["settings"],
     }
     state_path.write_text(json.dumps(new_state, indent=2), encoding="utf-8")
-
-    settings = resolved["settings"]
-    selected = resolved["selected_video"]
 
     if settings.get("paused"):
         meta = {
@@ -409,13 +438,6 @@ def fetch_video_and_settings(
         meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
         print("[fetch] Stream is paused via Telegram (/pause). Skipping download.")
         return meta
-
-    if not selected:
-        raise RuntimeError(
-            "No MP4 video or video link found in your Telegram group yet. "
-            "Make sure your Bot is Admin in the group, then send an MP4 video (<=20 MB) "
-            "or paste a Google Drive / direct .mp4 link in the group."
-        )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     filename = str(selected["filename"])
