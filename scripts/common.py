@@ -179,6 +179,7 @@ def _derive_twitch_watch_url(label: str, is_explicit_label: bool) -> str | None:
         cleaned = cleaned.split("|", 1)[1].strip()
     if cleaned.startswith(("http://", "https://")):
         return cleaned.rstrip("/")
+    cleaned = cleaned.lstrip("@")
     if re.fullmatch(r"[A-Za-z0-9_]{3,30}", cleaned):
         return f"https://www.twitch.tv/{cleaned.lower()}"
     return None
