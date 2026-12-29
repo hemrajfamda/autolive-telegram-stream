@@ -1,122 +1,74 @@
 # AutoLive Telegram-to-YouTube & Twitch
 
-A 100% serverless, free-tier automated live streaming system powered by **GitHub Actions + Telethon (MTProto) + FFmpeg**.
+A 100% serverless, zero-VPS automated live streaming system powered by **GitHub Actions + Telegram Bot API + FFmpeg** using only **4 essential GitHub Secrets**.
 
-Upload an MP4 video once to your Telegram Group/Channel. Every day at your scheduled IST time, GitHub Actions wakes up, downloads the video (up to **2 GB**), loops it seamlessly to **YouTube**, **Twitch**, and/or **multiple channels simultaneously**, enforces a safe duration cap under GitHub's 6-hour limit, and sends live status alerts to Telegram.
+Send a video (or Google Drive / direct `.mp4` link) to your Telegram Group. Every day at your scheduled IST time, GitHub Actions wakes up, sends your **YouTube & Twitch Live Links** to Telegram *before* streaming starts, loops your video live to **YouTube**, **Twitch**, and/or **multiple channels simultaneously**, sends the **Live Started** confirmation with watch links, and stops cleanly under GitHub's 6-hour limit.
 
-If you don't upload a new video today, **yesterday's video automatically loops again**. You can also switch videos, change duration, pause, or pick which channels go live **directly from Telegram** without touching code!
-
----
-
-## Important Note on GitHub Actions Free Tier
-- **Public repository (Recommended):** **Unlimited** free GitHub Actions minutes! Your stream keys and Telegram credentials remain 100% encrypted inside **GitHub Repository Secrets** and are automatically masked in logs.
-- **Private repository:** Limited to 2,000 free minutes/month (~33 hours/month). Daily 4-hour streams require ~120 hours/month, so keep this repository **Public** for zero-cost daily streaming.
+If you don't send a new video today, **yesterday's video automatically loops again**.
 
 ---
 
-## Features
-- **Zero VPS / Zero Server Cost:** Runs entirely on GitHub Actions (`ubuntu-latest`).
-- **Up to 2 GB Video Support:** Uses Telethon MTProto instead of the 20 MB Bot API limit.
-- **Simultaneous Multi-Platform & Multi-Channel Streaming:** Stream to YouTube, Twitch, multiple YouTube/Twitch channels, and custom RTMP endpoints at the same time via FFmpeg `tee` muxer.
-- **Automatic Fallback Video:** Didn't upload a new video today? Automatically re-streams the latest video in the group.
-- **Control From Telegram:** Change which video plays, pause/resume streams, switch channels, or change duration directly by sending commands in your Telegram group.
-- **Auto-Reconnect & Silent-Audio Guard:** Automatically recovers from transient RTMP network drops and injects silent AAC audio if an uploaded MP4 has no audio track.
-- **IST Status Alerts:** Telegram Bot sends notifications for Fetching, Started, Paused, Reconnecting, Ended, and Error with IST timestamps.
+## Only 4 GitHub Secrets Needed (Minimum APIs!)
+Go to your GitHub repo: **Settings → Secrets and variables → Actions → New repository secret**.
+
+| Secret Name | What to Put | Required? |
+|---|---|---|
+| `TG_BOT_TOKEN` | Your Telegram Bot Token from `@BotFather` | **Yes** |
+| `TG_CHAT_ID` | Your Telegram Group/Channel Chat ID (e.g. `-1001234567890`) | **Yes** |
+| `YT_STREAM_KEY` | YouTube Stream Key — use `@YourHandle=your-stream-key` so Telegram auto-receives your clickable YouTube Live link! | At least YT or Twitch |
+| `TWITCH_STREAM_KEY` | Twitch Stream Key — use `your_twitch_username=your-stream-key` so Telegram auto-receives your clickable `twitch.tv/username` link! | At least YT or Twitch |
+
+> **Multi-Channel Format (No extra secrets needed!):**
+> - **Multiple YouTube channels:** `@Channel1=key1,@Channel2=key2`
+> - **Multiple Twitch channels:** `twitchuser1=live_key1,twitchuser2=live_key2`
+> - Leave either secret blank if you don't want to stream to that platform.
 
 ---
 
-## Telegram Remote Control Commands
-Send any of these messages inside your `TG_SOURCE_CHAT_ID` group **before** the scheduled stream starts:
-
-| Command | What it does |
-|---|---|
-| *(Upload any `.mp4`)* | Automatically becomes today's active loop video |
-| Reply `/live` or `/select` to an older video | Switches today's stream to that specific video |
-| `/video #2` | Picks the 2nd most recent video in the group (`#1` = latest) |
-| `/video lofi` | Picks the latest video whose filename contains `lofi` |
-| `/video latest` | Resets selection back to the newest video |
-| `/set duration=5h` | Overrides stream duration (`4h`, `3.5h`, `90m`, or seconds like `14400`) |
-| `/set channels=youtube` | Streams only to YouTube channel(s) (`all`, `youtube`, `twitch`, or channel names like `MainYT,MainTwitch`) |
-| `/set copy=true` | Enables zero-CPU `-c copy` mode if your MP4 is already stream-ready (`copy=false` to re-encode) |
-| `/set bitrate=3000k` | Changes video bitrate (default `2500k`) |
-| `/pause` / `/resume` | Skips scheduled streams cleanly until `/resume` is sent |
+## Telegram Live Links & Status Flow
+On every scheduled run, your Telegram group automatically receives:
+1. **⏳ Before stream starts (`Preparing`):** Sends your clickable YouTube & Twitch live watch URLs immediately while fetching the video.
+2. **🔴 When live begins (`Started`):** Sends confirmation with video filename, mode, duration, IST time, and clickable YouTube & Twitch live URLs.
+3. **✅ When finished (`Ended`):** Sends total runtime and channel links.
+4. **❌ On any error (`Error`):** Sends the exact sanitized error reason (stream keys are always masked).
 
 ---
 
-## Multi-Channel Setup
-You do **not** need extra environment variables to add multiple channels!
+## Step-by-Step Setup
 
-- **Single channel:**
-  - `YT_STREAM_KEY` = `abcd-1234-efgh-5678`
-  - `TWITCH_STREAM_KEY` = `live_123456_abcdef`
-- **Multiple YouTube / Twitch channels (comma-separated `Name=Key`):**
-  - `YT_STREAM_KEY` = `MainYT=abcd-1234-efgh-5678,GamingYT=wxyz-9876-ijkl-5432`
-  - `TWITCH_STREAM_KEY` = `MainTwitch=live_111111_aaa,AltTwitch=live_222222_bbb`
-- **Custom RTMP targets (Kick, Facebook, Restream, etc.):**
-  - `MULTISTREAM_RTMP_URL` = `Kick=rtmps://fa723fc1b171.global-contribute.live-video.net/app/sk_...,Custom=rtmp://host/live/key`
-
-Leave any unused platform blank—AutoLive automatically skips unconfigured platforms.
-
----
-
-## Step-by-Step Setup Guide
-
-### Step 1: Get Telegram API Credentials & Generate `TG_SESSION_STRING`
-1. Go to [https://my.telegram.org](https://my.telegram.org) and log in with your phone number.
-2. Open **API development tools**, create an app, and note your **`TG_API_ID`** and **`TG_API_HASH`**.
-3. Run the session generator once on your PC, Mac, Linux, or Android (Termux):
-   ```bash
-   git clone https://github.com/hemrajfamda/autolive-telegram-stream.git
-   cd autolive-telegram-stream
-   pip install telethon python-dotenv
-   python scripts/generate_session.py
-   ```
-4. Log in with your phone number + OTP. The script prints:
-   - Your **`TG_SESSION_STRING`**
-   - A list of your Telegram Groups/Channels and their exact Chat IDs (e.g. `-1001234567890`) for **`TG_SOURCE_CHAT_ID`**.
-
-### Step 2: Create a Telegram Notification Bot (`TG_BOT_TOKEN`)
-1. Message [@BotFather](https://t.me/BotFather) on Telegram and send `/newbot`.
+### 1. Create Your Telegram Bot (`TG_BOT_TOKEN`)
+1. Message [@BotFather](https://t.me/BotFather) on Telegram and run `/newbot`.
 2. Copy the **`TG_BOT_TOKEN`**.
-3. Add your new bot to your Telegram Group (`TG_SOURCE_CHAT_ID`) as a member/admin so it can post live status messages.
+3. Add the bot to your Telegram Group and **make the bot an Admin** in that group (required so the bot can read videos you upload).
 
-### Step 3: Add GitHub Repository Secrets
-Open your repository on GitHub: **Settings → Secrets and variables → Actions → New repository secret**.
+### 2. Get Your Group Chat ID (`TG_CHAT_ID`)
+1. Send any message (like `hello`) in your Telegram group.
+2. Open in your browser (replace `<YOUR_BOT_TOKEN>`):
+   `https://api.telegram.org/bot<YOUR_BOT_TOKEN>/getUpdates`
+3. Look for `"chat":{"id":-100...}` — copy that number (including the `-` sign) as **`TG_CHAT_ID`**.
 
-#### Required Secrets
-| Secret Name | Value |
-|---|---|
-| `TG_API_ID` | Numeric API ID from my.telegram.org |
-| `TG_API_HASH` | API Hash string from my.telegram.org |
-| `TG_SESSION_STRING` | Output from `scripts/generate_session.py` |
-| `TG_SOURCE_CHAT_ID` | Group/Channel ID (e.g. `-1001234567890`) where you upload MP4s |
-| `TG_BOT_TOKEN` | Bot token from `@BotFather` |
+### 3. Add Your YouTube & Twitch Stream Keys (`YT_STREAM_KEY`, `TWITCH_STREAM_KEY`)
+- **YouTube:** Copy your stream key from YouTube Studio → Go Live. Save Secret `YT_STREAM_KEY` as:
+  `@YourChannelHandle=xxxx-xxxx-xxxx-xxxx`
+  *(Your live link becomes `https://www.youtube.com/@YourChannelHandle/live` automatically!)*
+- **Twitch:** Copy your Primary Stream Key from Twitch Creator Dashboard → Settings → Stream. Save Secret `TWITCH_STREAM_KEY` as:
+  `your_twitch_username=live_123456_abcdef`
+  *(Your live link becomes `https://www.twitch.tv/your_twitch_username` automatically!)*
 
-#### Optional / Stream Target Secrets (Add at least one stream target)
-| Secret Name | Value |
-|---|---|
-| `YT_STREAM_KEY` | YouTube stream key (or `Name1=key1,Name2=key2` for multiple channels) |
-| `TWITCH_STREAM_KEY` | Twitch stream key (or `Name1=key1,Name2=key2` for multiple channels) |
-| `MULTISTREAM_RTMP_URL` | Optional extra RTMP URL(s) (Kick, Facebook, etc.) |
-| `TG_NOTIFY_CHAT_ID` | Optional separate chat ID for status alerts (defaults to `TG_SOURCE_CHAT_ID` if omitted) |
-| `STREAM_DURATION_SECONDS` | Optional default duration in seconds (default: `14400` = 4 hours, max `19800` = 5.5 hours) |
+### 4. Upload Your Video to Telegram
+- **Option A (Direct Telegram Upload — up to 20 MB):** Send an `.mp4` clip (e.g., 2–10 min loop clip <= 20 MB). FFmpeg loops it seamlessly for 4+ hours. *(Tip: Pin your main video in the group as a permanent backup!)*
+- **Option B (Large 1-hour+ Videos > 20 MB):** Paste a **Google Drive share link** (set sharing to *"Anyone with the link"*) or a direct `.mp4` URL in the Telegram group. No extra API keys required!
 
-### Step 4: Configure Your Daily IST Schedule
-GitHub Actions cron schedules run in **UTC**. **IST = UTC + 5 hours 30 minutes**.
-Edit `.github/workflows/auto_live.yml` to pick your preferred daily start time:
+### 5. Control Everything From Telegram
+Send commands in your Telegram group anytime before a scheduled run:
+- Reply `/live` or `/select` to an older video → switches today's stream to that video.
+- `/video #2` or `/video <name>` or `/video latest` → picks among recent videos.
+- `/set duration=5h` → sets duration (`4h`, `90m`, or seconds up to `19800`).
+- `/set channels=youtube` or `/set channels=twitch` or `/set channels=all` → picks active platforms/channels.
+- `/set copy=true` / `/set bitrate=3000k` → toggles stream copy or video bitrate.
+- `/pause` / `/resume` → pauses or resumes daily streams.
 
-| Desired IST Time | UTC Cron Expression |
-|---|---|
-| 06:00 AM IST | `'30 0 * * *'` |
-| 09:00 AM IST | `'30 3 * * *'` |
-| 12:00 PM IST | `'30 6 * * *'` |
-| 06:00 PM IST | `'30 12 * * *'` |
-| **07:00 PM IST (Default)** | `'30 13 * * *'` |
-| 09:00 PM IST | `'30 15 * * *'` |
-| 10:30 PM IST | `'0 17 * * *'` |
-
-### Step 5: Test With Manual `workflow_dispatch`
-1. Upload a test `.mp4` video to your Telegram Group.
-2. Go to GitHub → **Actions** tab → **AutoLive Telegram Stream** → **Run workflow**.
-3. First run with **`dry_run: true`** to verify Telegram download + FFmpeg decoding without going live.
-4. Once `dry_run` succeeds and sends Telegram alerts, run again with **`dry_run: false`** and **`duration_seconds: 120`** (2-minute live test) to verify YouTube & Twitch live playback!
+### 6. Schedule & First Test
+- Default schedule in [auto_live.yml](file:///home/antigravity/hemrajfamda/autolive-telegram-stream/.github/workflows/auto_live.yml): **`30 13 * * *` (7:00 PM IST daily)**.
+- Keep this repository **Public** so GitHub Actions gives you **unlimited free minutes** (Secrets are always encrypted and never exposed).
+- Test manually via **Actions → AutoLive Telegram Stream → Run workflow** (`dry_run: true` first, then `dry_run: false` with `duration_seconds: 120`).

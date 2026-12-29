@@ -16,5 +16,6 @@ venv/
 input_video.mp4
 *.mp4
 stream_meta.json
+state.json
 .autolive_error_sent
 *.log

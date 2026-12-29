@@ -244,6 +244,8 @@ def resolve_runtime_config(
         twitch_stream_key=os.getenv("TWITCH_STREAM_KEY"),
         multistream_rtmp_url=os.getenv("MULTISTREAM_RTMP_URL"),
         channel_filter=channel_filter,
+        yt_watch_override=tg_settings.get("yt_link"),
+        twitch_watch_override=tg_settings.get("twitch_link"),
     )
 
     return {
@@ -283,8 +285,7 @@ def run_stream(
 
     if not targets and not dry_run:
         raise RuntimeError(
-            "No streaming targets configured. Set at least one of: "
-            "YT_STREAM_KEY, TWITCH_STREAM_KEY, or MULTISTREAM_RTMP_URL."
+            "No streaming targets configured. Set YT_STREAM_KEY and/or TWITCH_STREAM_KEY in GitHub Secrets."
         )
 
     probe_info = probe_media(input_path)
@@ -312,7 +313,7 @@ def run_stream(
     notify_started(
         video_name=video_name,
         size_mb=size_mb,
-        channels=channel_labels,
+        targets=targets,
         duration_seconds=duration_seconds,
         mode_label=mode_label,
         selection_reason=selection_reason,
@@ -351,7 +352,7 @@ def run_stream(
             err_tail = sanitize_text(proc.stderr.strip()[-1000:], targets)
             raise RuntimeError(f"Dry-run FFmpeg verification failed: {err_tail}")
         runtime = int(time.monotonic() - stream_started_at)
-        notify_ended(video_name=video_name, runtime_seconds=runtime, dry_run=True)
+        notify_ended(video_name=video_name, runtime_seconds=runtime, targets=targets, dry_run=True)
         print("[stream] Dry-run verification succeeded!")
         return 0
 
@@ -442,7 +443,7 @@ def run_stream(
         time.sleep(sleep_secs)
 
     total_runtime = int(time.monotonic() - stream_started_at)
-    notify_ended(video_name=video_name, runtime_seconds=total_runtime, dry_run=False)
+    notify_ended(video_name=video_name, runtime_seconds=total_runtime, targets=targets, dry_run=False)
     print(f"[stream] Stream finished. Total runtime: {format_duration(total_runtime)}")
     return 0
 

@@ -1,4 +1,4 @@
-"""Telegram Bot API notifier for AutoLive stream lifecycle updates."""
+"""Telegram Bot API notifier for AutoLive stream lifecycle updates & live links."""
 
 from __future__ import annotations
 
@@ -11,12 +11,17 @@ from pathlib import Path
 import requests
 from dotenv import load_dotenv
 
-# Ensure repo root is importable when running `python scripts/notify.py`
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from scripts.common import format_duration, format_ist  # noqa: E402
+from scripts.common import (  # noqa: E402
+    StreamTarget,
+    format_duration,
+    format_ist,
+    get_telegram_chat_id,
+    parse_stream_targets,
+)
 
 load_dotenv()
 
@@ -29,17 +34,10 @@ def send_telegram_message(
 ) -> bool:
     """Send a message to Telegram via Bot API. Returns True on success."""
     token = (bot_token or os.getenv("TG_BOT_TOKEN") or "").strip()
-    target_chat = (
-        chat_id
-        or os.getenv("TG_NOTIFY_CHAT_ID")
-        or os.getenv("TG_SOURCE_CHAT_ID")
-        or ""
-    ).strip()
+    target_chat = (chat_id or get_telegram_chat_id()).strip()
 
     if not token or not target_chat:
-        print(
-            "[notify] Skipping Telegram notification: TG_BOT_TOKEN or TG_NOTIFY_CHAT_ID/TG_SOURCE_CHAT_ID not set."
-        )
+        print("[notify] Skipping Telegram notification: TG_BOT_TOKEN or TG_CHAT_ID not set.")
         return False
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
@@ -61,10 +59,34 @@ def send_telegram_message(
         return False
 
 
-def notify_downloading() -> bool:
+def format_target_links_html(targets: list[StreamTarget]) -> str:
+    """Render channel names and clickable live watch URLs."""
+    if not targets:
+        return "• <i>No stream targets configured</i>"
+    lines: list[str] = []
+    for target in targets:
+        safe_label = html.escape(target.label)
+        if target.watch_url:
+            safe_url = html.escape(target.watch_url)
+            lines.append(f"• <b>{safe_label}:</b> {safe_url}")
+        else:
+            lines.append(f"• <b>{safe_label}:</b> <i>(Live link not set — use @handle=key in Secret)</i>")
+    return "\n".join(lines)
+
+
+def notify_preparing(targets: list[StreamTarget] | None = None) -> bool:
+    """Send pre-stream notification with live watch links before downloading/streaming starts."""
+    if targets is None:
+        targets = parse_stream_targets(
+            yt_stream_key=os.getenv("YT_STREAM_KEY"),
+            twitch_stream_key=os.getenv("TWITCH_STREAM_KEY"),
+            multistream_rtmp_url=os.getenv("MULTISTREAM_RTMP_URL"),
+        )
+    links_block = format_target_links_html(targets)
     msg = (
-        "📥 <b>AutoLive: Fetching Video</b>\n"
-        "Checking Telegram group for the latest video & settings...\n"
+        "⏳ <b>LIVE STREAM PREPARING (Going Live Soon)</b>\n"
+        "📥 Fetching video &amp; settings from Telegram...\n"
+        f"🔗 <b>Live Links:</b>\n{links_block}\n"
         f"🕒 <b>Time:</b> {html.escape(format_ist())}"
     )
     return send_telegram_message(msg)
@@ -83,18 +105,18 @@ def notify_paused() -> bool:
 def notify_started(
     video_name: str,
     size_mb: float,
-    channels: list[str],
+    targets: list[StreamTarget],
     duration_seconds: int,
     mode_label: str,
     selection_reason: str,
     dry_run: bool = False,
 ) -> bool:
     prefix = "🧪 <b>DRY RUN — STREAM READY</b>" if dry_run else "🔴 <b>LIVE STREAM STARTED</b>"
-    channels_text = ", ".join(channels) if channels else "None"
+    links_block = format_target_links_html(targets) if targets else "• <i>Dry-Run (no RTMP keys set)</i>"
     msg = (
         f"{prefix}\n"
         f"🎬 <b>Video:</b> <code>{html.escape(video_name)}</code> ({size_mb:.1f} MB)\n"
-        f"📡 <b>Channels:</b> {html.escape(channels_text)}\n"
+        f"🔗 <b>Live Links:</b>\n{links_block}\n"
         f"⏱️ <b>Scheduled Duration:</b> {html.escape(format_duration(duration_seconds))} ({duration_seconds}s)\n"
         f"⚙️ <b>Mode:</b> {html.escape(mode_label)}\n"
         f"🎯 <b>Selection:</b> {html.escape(selection_reason)}\n"
@@ -103,11 +125,20 @@ def notify_started(
     return send_telegram_message(msg)
 
 
-def notify_ended(video_name: str, runtime_seconds: int, dry_run: bool = False) -> bool:
+def notify_ended(
+    video_name: str,
+    runtime_seconds: int,
+    targets: list[StreamTarget] | None = None,
+    dry_run: bool = False,
+) -> bool:
     header = "🧪 <b>DRY RUN COMPLETED</b>" if dry_run else "✅ <b>LIVE STREAM ENDED CLEANLY</b>"
+    links_line = ""
+    if targets:
+        links_line = f"\n🔗 <b>Streamed To:</b>\n{format_target_links_html(targets)}"
     msg = (
         f"{header}\n"
-        f"🎬 <b>Video:</b> <code>{html.escape(video_name)}</code>\n"
+        f"🎬 <b>Video:</b> <code>{html.escape(video_name)}</code>"
+        f"{links_line}\n"
         f"⏱️ <b>Total Runtime:</b> {html.escape(format_duration(runtime_seconds))}\n"
         f"🕒 <b>Ended:</b> {html.escape(format_ist())}"
     )
@@ -141,7 +172,7 @@ def main() -> int:
     parser.add_argument(
         "--event",
         required=True,
-        choices=["downloading", "paused", "started", "ended", "error", "warning", "custom"],
+        choices=["preparing", "downloading", "paused", "started", "ended", "error", "warning", "custom"],
         help="Notification event type",
     )
     parser.add_argument("--message", default="", help="Reason or custom message text")
@@ -149,8 +180,8 @@ def main() -> int:
     parser.add_argument("--runtime", type=int, default=0, help="Runtime in seconds")
     args = parser.parse_args()
 
-    if args.event == "downloading":
-        notify_downloading()
+    if args.event in {"preparing", "downloading"}:
+        notify_preparing()
     elif args.event == "paused":
         notify_paused()
     elif args.event == "ended":
@@ -163,10 +194,15 @@ def main() -> int:
         if args.message:
             send_telegram_message(args.message)
     elif args.event == "started":
+        targets = parse_stream_targets(
+            yt_stream_key=os.getenv("YT_STREAM_KEY"),
+            twitch_stream_key=os.getenv("TWITCH_STREAM_KEY"),
+            multistream_rtmp_url=os.getenv("MULTISTREAM_RTMP_URL"),
+        )
         notify_started(
             video_name=args.video,
             size_mb=0.0,
-            channels=["Configured targets"],
+            targets=targets,
             duration_seconds=args.runtime or 14400,
             mode_label="Standard",
             selection_reason="CLI trigger",

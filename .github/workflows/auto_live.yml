@@ -20,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       duration_seconds:
-        description: 'Stream duration in seconds or shorthand (e.g. 14400 or 4h). Leave blank for Secret/Telegram default.'
+        description: 'Stream duration in seconds or shorthand (e.g. 14400 or 4h). Leave blank for default (4h).'
         required: false
         type: string
         default: ''
@@ -41,16 +41,10 @@ jobs:
     timeout-minutes: 350  # 5h 50m safety cap (under GitHub Actions 6h hard limit)
 
     env:
-      TG_API_ID: ${{ secrets.TG_API_ID }}
-      TG_API_HASH: ${{ secrets.TG_API_HASH }}
-      TG_SESSION_STRING: ${{ secrets.TG_SESSION_STRING }}
-      TG_SOURCE_CHAT_ID: ${{ secrets.TG_SOURCE_CHAT_ID }}
       TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-      TG_NOTIFY_CHAT_ID: ${{ secrets.TG_NOTIFY_CHAT_ID }}
+      TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
       YT_STREAM_KEY: ${{ secrets.YT_STREAM_KEY }}
       TWITCH_STREAM_KEY: ${{ secrets.TWITCH_STREAM_KEY }}
-      MULTISTREAM_RTMP_URL: ${{ secrets.MULTISTREAM_RTMP_URL }}
-      STREAM_DURATION_SECONDS: ${{ secrets.STREAM_DURATION_SECONDS || '14400' }}
       INPUT_DURATION_SECONDS: ${{ github.event.inputs.duration_seconds }}
       DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
 
@@ -64,6 +58,14 @@ jobs:
           python-version: '3.12'
           cache: 'pip'
 
+      - name: Restore Telegram video & settings cache
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: autolive-state-${{ github.run_id }}
+          restore-keys: |
+            autolive-state-
+
       - name: Install FFmpeg
         run: |
           sudo apt-get update -qq
@@ -75,12 +77,19 @@ jobs:
           python -m pip install --upgrade pip
           pip install --no-cache-dir -r requirements.txt
 
-      - name: Notify Telegram (Fetching video)
-        run: python scripts/notify.py --event downloading
+      - name: Send pre-stream Live Links to Telegram
+        run: python scripts/notify.py --event preparing
 
       - name: Fetch latest video & settings from Telegram
         id: fetch
-        run: python scripts/fetch_video.py --output input_video.mp4 --meta stream_meta.json
+        run: python scripts/fetch_video.py --output input_video.mp4 --meta stream_meta.json --state state.json
+
+      - name: Save Telegram video & settings cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: autolive-state-${{ github.run_id }}
 
       - name: Start looped multistream
         id: stream
@@ -93,6 +102,6 @@ jobs:
             python scripts/notify.py --event error --message "Workflow failed unexpectedly. Logs: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           fi
 
-      - name: Cleanup local media artifacts
+      - name: Cleanup temporary media files
         if: always()
         run: rm -f input_video.mp4 input_video.mp4.part stream_meta.json .autolive_error_sent

@@ -26,18 +26,19 @@ VALID_X264_PRESETS = {
     "medium",
 }
 
-BOT_STATUS_PREFIXES = ("📥", "🔴", "✅", "❌", "⏸️", "🧪")
+BOT_STATUS_PREFIXES = ("📥", "⏳", "🔴", "✅", "❌", "⏸️", "🧪", "⚠️")
 
 
 @dataclass(frozen=True)
 class StreamTarget:
-    """Represents a single RTMP destination (YouTube, Twitch, or custom)."""
+    """Represents a single RTMP destination with an optional public live watch URL."""
 
     platform: str  # "youtube" | "twitch" | "multistream"
     label: str
     url: str
     secret_token: str
     masked_url: str
+    watch_url: str | None = None
 
 
 def now_ist() -> datetime:
@@ -115,14 +116,14 @@ def parse_duration(
     return seconds
 
 
-def parse_chat_id(raw: str) -> int | str:
-    """Convert numeric Telegram chat IDs to int; keep @usernames as strings."""
-    cleaned = str(raw).strip()
-    if not cleaned:
-        raise ValueError("Telegram chat ID cannot be empty.")
-    if re.fullmatch(r"-?\d+", cleaned):
-        return int(cleaned)
-    return cleaned
+def get_telegram_chat_id() -> str:
+    """Return configured Telegram chat ID (prefers TG_CHAT_ID)."""
+    return (
+        os.getenv("TG_CHAT_ID")
+        or os.getenv("TG_SOURCE_CHAT_ID")
+        or os.getenv("TG_NOTIFY_CHAT_ID")
+        or ""
+    ).strip()
 
 
 def mask_token(token: str) -> str:
@@ -154,21 +155,52 @@ def _split_entries(raw: str | None) -> list[str]:
     return entries
 
 
+def _derive_youtube_watch_url(label: str) -> str | None:
+    """Derive https://www.youtube.com/@handle/live from label if handle/ID/URL given."""
+    cleaned = label.strip()
+    if "|" in cleaned:
+        cleaned = cleaned.split("|", 1)[1].strip()
+    if cleaned.startswith(("http://", "https://")):
+        base = cleaned.rstrip("/")
+        return base if base.endswith("/live") else f"{base}/live"
+    if cleaned.startswith("@") and len(cleaned) > 1:
+        return f"https://www.youtube.com/{cleaned}/live"
+    if re.fullmatch(r"UC[A-Za-z0-9_-]{18,30}", cleaned):
+        return f"https://www.youtube.com/channel/{cleaned}/live"
+    return None
+
+
+def _derive_twitch_watch_url(label: str, is_explicit_label: bool) -> str | None:
+    """Derive https://www.twitch.tv/<username> when username label is provided."""
+    if not is_explicit_label:
+        return None
+    cleaned = label.strip()
+    if "|" in cleaned:
+        cleaned = cleaned.split("|", 1)[1].strip()
+    if cleaned.startswith(("http://", "https://")):
+        return cleaned.rstrip("/")
+    if re.fullmatch(r"[A-Za-z0-9_]{3,30}", cleaned):
+        return f"https://www.twitch.tv/{cleaned.lower()}"
+    return None
+
+
 def parse_stream_targets(
     yt_stream_key: str | None = None,
     twitch_stream_key: str | None = None,
     multistream_rtmp_url: str | None = None,
     channel_filter: str | None = None,
+    yt_watch_override: str | None = None,
+    twitch_watch_override: str | None = None,
     yt_rtmp_base: str | None = None,
     twitch_rtmp_base: str | None = None,
 ) -> list[StreamTarget]:
     """Parse single or multi-channel stream keys into StreamTarget objects.
 
     Supports:
-    - Single key: "xxxx-xxxx-xxxx"
-    - Multiple labeled keys: "MainYT=xxxx,GamingYT=yyyy"
-    - Multiple unlabeled keys: "xxxx,yyyy"
-    - Optional channel_filter (e.g. "youtube", "twitch", "MainYT,MainTwitch")
+    - YouTube with handle for auto live link: "@MyChannel=xxxx-xxxx"
+    - Twitch with username for auto live link: "my_twitch_name=live_xxx"
+    - Plain key: "xxxx-xxxx"
+    - Multi-channel: "@Ch1=key1,@Ch2=key2"
     """
     yt_base = (yt_rtmp_base or os.getenv("YT_RTMP_URL") or DEFAULT_YT_RTMP_URL).strip().rstrip("/")
     twitch_base = (
@@ -183,12 +215,16 @@ def parse_stream_targets(
         entries = _split_entries(raw_val)
         unnamed_idx = 0
         for entry in entries:
+            is_explicit = False
             if "=" in entry and not entry.lower().startswith(("rtmp://", "rtmps://")):
                 label_part, key_part = entry.split("=", 1)
-                label = label_part.strip() or default_label
+                raw_label = label_part.strip()
+                label = raw_label.split("|", 1)[0].strip() if "|" in raw_label else (raw_label or default_label)
                 key = key_part.strip()
+                is_explicit = bool(raw_label)
             else:
                 unnamed_idx += 1
+                raw_label = ""
                 label = default_label if len(entries) == 1 else f"{default_label}-{unnamed_idx}"
                 key = entry
 
@@ -202,6 +238,16 @@ def parse_stream_targets(
                 full_url = f"{base_url}/{key}"
                 secret_token = key
 
+            watch_url: str | None = None
+            if platform == "youtube":
+                watch_url = _derive_youtube_watch_url(raw_label) if is_explicit else None
+                if not watch_url and yt_watch_override:
+                    watch_url = yt_watch_override.strip()
+            elif platform == "twitch":
+                watch_url = _derive_twitch_watch_url(raw_label, is_explicit)
+                if not watch_url and twitch_watch_override:
+                    watch_url = twitch_watch_override.strip()
+
             targets.append(
                 StreamTarget(
                     platform=platform,
@@ -209,13 +255,13 @@ def parse_stream_targets(
                     url=full_url,
                     secret_token=secret_token,
                     masked_url=_build_masked_url(full_url, secret_token),
+                    watch_url=watch_url,
                 )
             )
 
     add_platform_entries(yt_stream_key, "youtube", "YouTube", yt_base)
     add_platform_entries(twitch_stream_key, "twitch", "Twitch", twitch_base)
 
-    # Custom / Multistream RTMP URLs
     ms_entries = _split_entries(multistream_rtmp_url)
     ms_unnamed = 0
     for entry in ms_entries:
@@ -246,6 +292,7 @@ def parse_stream_targets(
                 url=full_url,
                 secret_token=secret_token,
                 masked_url=_build_masked_url(full_url, secret_token),
+                watch_url=None,
             )
         )
 
@@ -278,71 +325,119 @@ def sanitize_text(text: str, targets: list[StreamTarget]) -> str:
     return sanitized
 
 
-def parse_telegram_commands(messages_oldest_first: list[dict[str, Any]]) -> dict[str, Any]:
-    """Resolve active video selection and stream settings from Telegram chat history.
+def extract_video_url_from_text(text: str) -> str | None:
+    """Extract a direct .mp4 or Google Drive link from a Telegram text message."""
+    if not text or text.strip().startswith("/"):
+        return None
+    urls = re.findall(r"https?://[^\s<>\"']+", text)
+    for url in urls:
+        lower = url.lower()
+        if (
+            "drive.google.com" in lower
+            or ".mp4" in lower
+            or "dropbox.com" in lower
+        ):
+            return url.rstrip(".,);")
+    return None
 
-    Each item in `messages_oldest_first` should have:
-      - id: int
-      - text: str
-      - is_video: bool
-      - filename: str
-      - size: int
-      - reply_to_msg_id: int | None
-      - is_bot: bool
-    """
-    videos: list[dict[str, Any]] = []
-    videos_by_id: dict[int, dict[str, Any]] = {}
-    selected_msg_id: int | None = None
-    selection_reason = "Latest video in group"
 
-    settings: dict[str, Any] = {
+def parse_telegram_commands(
+    messages_oldest_first: list[dict[str, Any]],
+    initial_state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve active video selection and stream settings from Telegram chat history/state."""
+    state = initial_state or {}
+    videos: list[dict[str, Any]] = list(state.get("videos") or [])
+    videos_by_msg_id: dict[int, dict[str, Any]] = {
+        int(v["message_id"]): v for v in videos if v.get("message_id") is not None
+    }
+    known_keys = {
+        (v.get("message_id"), v.get("file_id"), v.get("url")) for v in videos
+    }
+
+    selected_msg_id: int | None = state.get("selected_msg_id")
+    selection_reason: str = state.get("selection_reason") or "Latest video in group"
+
+    default_settings: dict[str, Any] = {
         "paused": False,
         "duration_seconds": None,
         "channels": None,
         "copy_codec": None,
         "video_bitrate": None,
         "preset": None,
+        "yt_link": None,
+        "twitch_link": None,
     }
+    settings = {**default_settings, **(state.get("settings") or {})}
 
     for msg in messages_oldest_first:
         msg_id = int(msg["id"])
         text = (msg.get("text") or "").strip()
         is_bot = bool(msg.get("is_bot", False))
 
-        # Ignore bot status notifications so they never interfere with commands
         if is_bot or text.startswith(BOT_STATUS_PREFIXES):
             continue
 
         if msg.get("is_video"):
-            videos.append(msg)
-            videos_by_id[msg_id] = msg
+            entry = {
+                "message_id": msg_id,
+                "source_type": msg.get("source_type", "telegram_file"),
+                "file_id": msg.get("file_id"),
+                "url": msg.get("url"),
+                "filename": msg.get("filename") or f"video_{msg_id}.mp4",
+                "size": int(msg.get("size") or 0),
+            }
+            dedup_key = (entry["message_id"], entry["file_id"], entry["url"])
+            if dedup_key not in known_keys:
+                videos.append(entry)
+                known_keys.add(dedup_key)
+            videos_by_msg_id[msg_id] = entry
             selected_msg_id = msg_id
             selection_reason = "Latest uploaded video in group"
+            continue
+
+        # Also allow pasting a direct MP4 / Google Drive URL as a video source
+        pasted_url = extract_video_url_from_text(text)
+        if pasted_url:
+            entry = {
+                "message_id": msg_id,
+                "source_type": "url",
+                "file_id": None,
+                "url": pasted_url,
+                "filename": f"link_video_{msg_id}.mp4",
+                "size": 0,
+            }
+            dedup_key = (entry["message_id"], entry["file_id"], entry["url"])
+            if dedup_key not in known_keys:
+                videos.append(entry)
+                known_keys.add(dedup_key)
+            videos_by_msg_id[msg_id] = entry
+            selected_msg_id = msg_id
+            selection_reason = "Latest video link in group"
             continue
 
         if not text.startswith("/"):
             continue
 
-        # Normalize "/cmd@MyBot ..." -> "/cmd ..."
         parts = text.split(None, 1)
         cmd = parts[0].split("@", 1)[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
         reply_id = msg.get("reply_to_msg_id")
 
         if cmd in {"/live", "/use", "/select"}:
-            if reply_id and int(reply_id) in videos_by_id:
+            if reply_id and int(reply_id) in videos_by_msg_id:
                 selected_msg_id = int(reply_id)
                 selection_reason = f"Selected via reply ({cmd})"
             elif arg:
                 matched = _match_video_arg(videos, arg)
                 if matched:
-                    selected_msg_id = int(matched["id"])
+                    selected_msg_id = int(matched["message_id"])
                     selection_reason = f"Selected via '{cmd} {arg}'"
 
         elif cmd == "/video" and arg:
             matched = _match_video_arg(videos, arg)
             if matched:
-                selected_msg_id = int(matched["id"])
+                selected_msg_id = int(matched["message_id"])
                 selection_reason = f"Selected via '/video {arg}'"
 
         elif cmd == "/pause":
@@ -354,13 +449,21 @@ def parse_telegram_commands(messages_oldest_first: list[dict[str, Any]]) -> dict
         elif cmd == "/set" and arg:
             _apply_set_pairs(arg, settings)
 
-    # Fallback if selected video was deleted or nothing was selected
-    selected_video = videos_by_id.get(selected_msg_id) if selected_msg_id else None
+    # Keep last 30 videos in cached history so state stays small and tidy
+    if len(videos) > 30:
+        videos = videos[-30:]
+        videos_by_msg_id = {
+            int(v["message_id"]): v for v in videos if v.get("message_id") is not None
+        }
+
+    selected_video = videos_by_msg_id.get(selected_msg_id) if selected_msg_id else None
     if selected_video is None and videos:
         selected_video = videos[-1]
         selection_reason = "Latest available video in group"
 
     return {
+        "videos": videos,
+        "selected_msg_id": selected_video["message_id"] if selected_video else None,
         "selected_video": selected_video,
         "selection_reason": selection_reason,
         "total_videos_found": len(videos),
@@ -377,7 +480,6 @@ def _match_video_arg(videos: list[dict[str, Any]], arg: str) -> dict[str, Any] |
     if lowered == "latest":
         return videos[-1]
 
-    # Support #1 (latest), #2 (2nd latest), etc.
     idx_match = re.fullmatch(r"#?(\d+)", lowered)
     if idx_match:
         index_from_end = int(idx_match.group(1))
@@ -385,7 +487,6 @@ def _match_video_arg(videos: list[dict[str, Any]], arg: str) -> dict[str, Any] |
             return videos[-index_from_end]
         return None
 
-    # Substring match on filename (newest match wins)
     for video in reversed(videos):
         fname = (video.get("filename") or "").lower()
         if lowered in fname:
@@ -395,7 +496,6 @@ def _match_video_arg(videos: list[dict[str, Any]], arg: str) -> dict[str, Any] |
 
 
 def _apply_set_pairs(arg: str, settings: dict[str, Any]) -> None:
-    # Support space or newline separated key=value tokens
     for token in re.split(r"[\s,]+", arg.strip()):
         if "=" not in token:
             continue
@@ -420,3 +520,7 @@ def _apply_set_pairs(arg: str, settings: dict[str, Any]) -> None:
                 settings["preset"] = v.lower()
         elif k in {"pause", "paused"}:
             settings["paused"] = parse_bool(v)
+        elif k in {"yt_link", "youtube_link"}:
+            settings["yt_link"] = v
+        elif k in {"twitch_link"}:
+            settings["twitch_link"] = v
