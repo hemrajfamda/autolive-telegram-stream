@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Environment & Secrets
+.env
+*.session
+*.session-journal
+
+# Downloaded / Runtime artifacts
+input_video.mp4
+*.mp4
+stream_meta.json
+.autolive_error_sent
+*.log

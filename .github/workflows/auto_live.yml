@@ -1,0 +1,98 @@
+name: AutoLive Telegram Stream
+
+on:
+  schedule:
+    # =========================================================================
+    # GitHub Actions cron runs in UTC.
+    # IST (Asia/Kolkata) = UTC + 5 hours 30 minutes
+    #
+    # Common IST -> UTC Examples:
+    #   06:00 AM IST  ->  '30 0 * * *'
+    #   09:00 AM IST  ->  '30 3 * * *'
+    #   12:00 PM IST  ->  '30 6 * * *'
+    #   06:00 PM IST  ->  '30 12 * * *'
+    #   07:00 PM IST  ->  '30 13 * * *'  <-- Default (7:00 PM IST daily)
+    #   09:00 PM IST  ->  '30 15 * * *'
+    #   10:30 PM IST  ->  '0 17 * * *'
+    # =========================================================================
+    - cron: '30 13 * * *'
+
+  workflow_dispatch:
+    inputs:
+      duration_seconds:
+        description: 'Stream duration in seconds or shorthand (e.g. 14400 or 4h). Leave blank for Secret/Telegram default.'
+        required: false
+        type: string
+        default: ''
+      dry_run:
+        description: 'Dry run (downloads & verifies video + FFmpeg without streaming live)'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: auto-live-stream
+  cancel-in-progress: false
+
+jobs:
+  live_stream:
+    name: Run Scheduled Live Stream
+    runs-on: ubuntu-latest
+    timeout-minutes: 350  # 5h 50m safety cap (under GitHub Actions 6h hard limit)
+
+    env:
+      TG_API_ID: ${{ secrets.TG_API_ID }}
+      TG_API_HASH: ${{ secrets.TG_API_HASH }}
+      TG_SESSION_STRING: ${{ secrets.TG_SESSION_STRING }}
+      TG_SOURCE_CHAT_ID: ${{ secrets.TG_SOURCE_CHAT_ID }}
+      TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+      TG_NOTIFY_CHAT_ID: ${{ secrets.TG_NOTIFY_CHAT_ID }}
+      YT_STREAM_KEY: ${{ secrets.YT_STREAM_KEY }}
+      TWITCH_STREAM_KEY: ${{ secrets.TWITCH_STREAM_KEY }}
+      MULTISTREAM_RTMP_URL: ${{ secrets.MULTISTREAM_RTMP_URL }}
+      STREAM_DURATION_SECONDS: ${{ secrets.STREAM_DURATION_SECONDS || '14400' }}
+      INPUT_DURATION_SECONDS: ${{ github.event.inputs.duration_seconds }}
+      DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version | head -n 2
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --no-cache-dir -r requirements.txt
+
+      - name: Notify Telegram (Fetching video)
+        run: python scripts/notify.py --event downloading
+
+      - name: Fetch latest video & settings from Telegram
+        id: fetch
+        run: python scripts/fetch_video.py --output input_video.mp4 --meta stream_meta.json
+
+      - name: Start looped multistream
+        id: stream
+        run: python scripts/start_stream.py --input input_video.mp4 --meta stream_meta.json
+
+      - name: Notify Telegram on unexpected workflow failure
+        if: failure()
+        run: |
+          if [ ! -f .autolive_error_sent ]; then
+            python scripts/notify.py --event error --message "Workflow failed unexpectedly. Logs: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          fi
+
+      - name: Cleanup local media artifacts
+        if: always()
+        run: rm -f input_video.mp4 input_video.mp4.part stream_meta.json .autolive_error_sent
