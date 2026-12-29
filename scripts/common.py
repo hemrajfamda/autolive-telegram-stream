@@ -361,6 +361,7 @@ def parse_telegram_commands(
     default_settings: dict[str, Any] = {
         "paused": False,
         "duration_seconds": None,
+        "loops": None,
         "channels": None,
         "copy_codec": None,
         "video_bitrate": None,
@@ -508,6 +509,12 @@ def _apply_set_pairs(arg: str, settings: dict[str, Any]) -> None:
                 settings["duration_seconds"] = parse_duration(v)
             except ValueError:
                 pass
+        elif k in {"loops", "loop", "loop_count"}:
+            lowered = v.lower()
+            if lowered in {"0", "inf", "infinite", "unlimited", "none"}:
+                settings["loops"] = None
+            elif v.isdigit() and int(v) >= 1:
+                settings["loops"] = int(v)
         elif k in {"channels", "channel", "platform", "platforms"}:
             settings["channels"] = v
         elif k in {"copy", "copy_codec"}:

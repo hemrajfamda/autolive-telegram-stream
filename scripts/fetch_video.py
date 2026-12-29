@@ -169,22 +169,96 @@ def _download_stream(resp: requests.Response, dest_part: Path, label: str, expec
     return downloaded
 
 
-def _download_telegram_file(token: str, file_id: str, filename: str, expected_size: int, output_path: Path) -> int:
-    if expected_size > BOT_API_MAX_BYTES:
+def _download_via_bot_mtproto(
+    bot_token: str,
+    chat_id: str,
+    message_id: int,
+    filename: str,
+    expected_size: int,
+    output_path: Path,
+) -> int:
+    """Download >20 MB Telegram files using Bot MTProto (requires TG_API_ID & TG_API_HASH, no phone OTP)."""
+    import asyncio
+    from telethon import TelegramClient
+    from telethon.sessions import MemorySession
+
+    raw_api_id = (os.getenv("TG_API_ID") or "").strip()
+    api_hash = (os.getenv("TG_API_HASH") or "").strip()
+    if not raw_api_id.isdigit() or not api_hash:
         raise RuntimeError(
-            f"Video '{filename}' is {expected_size / (1024**2):.1f} MB, which exceeds Telegram Bot API's "
-            "20 MB direct download limit. Compress the loop clip under 20 MB (FFmpeg loops it for hours) "
-            "OR paste a Google Drive / direct .mp4 link in the Telegram group."
+            f"Video '{filename}' is {expected_size / (1024**2):.1f} MB (Telegram Bot API limit is 20 MB). "
+            "Either:\n"
+            "1) Upload the 300 MB video to Google Drive ('Anyone with the link') and paste that link in the Telegram group (0 extra secrets!), OR\n"
+            "2) Add TG_API_ID and TG_API_HASH to GitHub Secrets so your Bot can download up to 2 GB directly from Telegram."
         )
+
+    api_id = int(raw_api_id)
+    chat_ref: int | str = int(chat_id) if re.fullmatch(r"-?\d+", chat_id) else chat_id
+
+    async def _run() -> int:
+        part_path = output_path.with_suffix(output_path.suffix + ".part")
+        if part_path.exists():
+            part_path.unlink()
+
+        last_pct = -10
+
+        def progress(received: int, total: int) -> None:
+            nonlocal last_pct
+            if total <= 0:
+                return
+            pct = int((received * 100) / total)
+            if pct >= last_pct + 10 or pct == 100:
+                last_pct = pct
+                print(
+                    f"[fetch] MTProto downloading {filename}: {pct}% "
+                    f"({received / (1024**2):.1f} / {total / (1024**2):.1f} MB)",
+                    flush=True,
+                )
+
+        client = TelegramClient(MemorySession(), api_id, api_hash)
+        await client.start(bot_token=bot_token)
+        try:
+            entity = await client.get_entity(chat_ref)
+            msg = await client.get_messages(entity, ids=message_id)
+            if not msg or not msg.media:
+                raise RuntimeError(f"Bot MTProto could not find message #{message_id} in {chat_id}.")
+            downloaded = await client.download_media(msg, file=str(part_path), progress_callback=progress)
+            if not downloaded or not Path(downloaded).exists():
+                raise RuntimeError(f"Bot MTProto download failed for '{filename}'.")
+            actual_size = Path(downloaded).stat().st_size
+            if actual_size <= 0:
+                raise RuntimeError(f"Downloaded file '{filename}' is empty.")
+            if output_path.exists():
+                output_path.unlink()
+            Path(downloaded).replace(output_path)
+            return actual_size
+        finally:
+            await client.disconnect()
+
+    return asyncio.run(_run())
+
+
+def _download_telegram_file(
+    token: str,
+    chat_id: str,
+    message_id: int,
+    file_id: str,
+    filename: str,
+    expected_size: int,
+    output_path: Path,
+) -> int:
+    if expected_size > BOT_API_MAX_BYTES:
+        print(
+            f"[fetch] '{filename}' is {expected_size / (1024**2):.1f} MB (>20 MB Bot API limit). "
+            "Attempting Bot MTProto fallback..."
+        )
+        return _download_via_bot_mtproto(token, chat_id, message_id, filename, expected_size, output_path)
 
     try:
         file_info = _bot_api(token, "getFile", {"file_id": file_id})
     except RuntimeError as exc:
         if "too big" in str(exc).lower():
-            raise RuntimeError(
-                f"Video '{filename}' exceeds Telegram Bot API's 20 MB limit. "
-                "Send a <=20 MB loop clip OR paste a Google Drive / direct .mp4 link in the group."
-            ) from exc
+            return _download_via_bot_mtproto(token, chat_id, message_id, filename, expected_size, output_path)
         raise
 
     file_path = file_info.get("file_path")
@@ -243,6 +317,14 @@ def _download_from_url(raw_url: str, filename: str, output_path: Path) -> int:
                 params["uuid"] = uuid_match.group(1)
             resp = session.get("https://drive.usercontent.google.com/download", params=params, stream=True, timeout=120)
             resp.raise_for_status()
+
+    final_ct = (resp.headers.get("Content-Type") or "").lower()
+    if "text/html" in final_ct:
+        resp.close()
+        raise RuntimeError(
+            "URL returned an HTML webpage instead of a video file. "
+            "If using Google Drive, set file sharing to 'Anyone with the link'."
+        )
 
     try:
         actual_size = _download_stream(resp, part_path, filename)
@@ -339,6 +421,8 @@ def fetch_video_and_settings(
     elif selected.get("file_id"):
         actual_size = _download_telegram_file(
             token=token,
+            chat_id=chat_id,
+            message_id=int(selected.get("message_id") or 0),
             file_id=str(selected["file_id"]),
             filename=filename,
             expected_size=int(selected.get("size") or 0),

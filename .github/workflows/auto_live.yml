@@ -19,8 +19,13 @@ on:
 
   workflow_dispatch:
     inputs:
+      loop_count:
+        description: 'Number of times to loop video (e.g. 2). Leave blank for continuous time-based loop.'
+        required: false
+        type: string
+        default: ''
       duration_seconds:
-        description: 'Stream duration in seconds or shorthand (e.g. 14400 or 4h). Leave blank for default (4h).'
+        description: 'Stream duration in seconds or shorthand (e.g. 14400 or 4h). Leave blank for default.'
         required: false
         type: string
         default: ''
@@ -43,8 +48,11 @@ jobs:
     env:
       TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
       TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+      TG_API_ID: ${{ secrets.TG_API_ID }}
+      TG_API_HASH: ${{ secrets.TG_API_HASH }}
       YT_STREAM_KEY: ${{ secrets.YT_STREAM_KEY }}
       TWITCH_STREAM_KEY: ${{ secrets.TWITCH_STREAM_KEY }}
+      INPUT_LOOP_COUNT: ${{ github.event.inputs.loop_count }}
       INPUT_DURATION_SECONDS: ${{ github.event.inputs.duration_seconds }}
       DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
 

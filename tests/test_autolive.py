@@ -120,8 +120,19 @@ class TestAutoLive(unittest.TestCase):
         cmd_dry = build_ffmpeg_command(Path("input_video.mp4"), [], 14400, dry_run=True)
         self.assertEqual(cmd_dry[-2:], ["null", "-"])
 
+        cmd_two_loops = build_ffmpeg_command(Path("input_video.mp4"), targets_single, 19800, loops=2)
+        loop_flag_idx = cmd_two_loops.index("-stream_loop")
+        self.assertEqual(cmd_two_loops[loop_flag_idx + 1], "1")
+
     def test_resolve_runtime_config_precedence(self) -> None:
-        meta = {"settings": {"duration_seconds": 10800, "copy_codec": True, "yt_link": "https://youtube.com/@Custom/live"}}
+        meta = {
+            "settings": {
+                "duration_seconds": 10800,
+                "loops": 2,
+                "copy_codec": True,
+                "yt_link": "https://youtube.com/@Custom/live",
+            }
+        }
         with patch.dict(
             os.environ,
             {
@@ -133,8 +144,15 @@ class TestAutoLive(unittest.TestCase):
         ):
             cfg = resolve_runtime_config(meta)
             self.assertEqual(cfg["duration_seconds"], 7200)
+            self.assertEqual(cfg["loops"], 2)
             self.assertTrue(cfg["copy_codec"])
             self.assertEqual(cfg["targets"][0].watch_url, "https://youtube.com/@Custom/live")
+
+        # Parse /set loops=2 from Telegram
+        parsed = parse_telegram_commands(
+            [{"id": 10, "text": "/set loops=2", "is_video": False, "filename": "", "size": 0, "reply_to_msg_id": None, "is_bot": False}]
+        )
+        self.assertEqual(parsed["settings"]["loops"], 2)
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from scripts.common import (  # noqa: E402
     DEFAULT_DURATION_SECONDS,
+    MAX_DURATION_SECONDS,
     VALID_X264_PRESETS,
     StreamTarget,
     format_duration,
@@ -92,9 +93,11 @@ def build_ffmpeg_command(
     video_bitrate: str = DEFAULT_VIDEO_BITRATE,
     preset: str = DEFAULT_PRESET,
     has_audio: bool = True,
+    loops: int | None = None,
     dry_run: bool = False,
 ) -> list[str]:
     """Construct the FFmpeg command for single or multi-channel RTMP streaming."""
+    stream_loop_val = str(max(0, int(loops) - 1)) if (loops is not None and loops >= 1) else "-1"
     cmd: list[str] = [
         "ffmpeg",
         "-hide_banner",
@@ -105,7 +108,7 @@ def build_ffmpeg_command(
         "30",
         "-re",
         "-stream_loop",
-        "-1",
+        stream_loop_val,
         "-i",
         str(input_path),
     ]
@@ -195,11 +198,27 @@ def load_meta(meta_path: Path) -> dict[str, Any]:
 def resolve_runtime_config(
     meta: dict[str, Any],
     cli_duration: str | None = None,
+    cli_loops: str | None = None,
     cli_dry_run: bool = False,
 ) -> dict[str, Any]:
     tg_settings = meta.get("settings") or {}
 
-    # Priority: CLI/workflow_dispatch input > Telegram /set > Secret/Env > Default
+    # Priority for loop count: CLI/workflow_dispatch > Telegram /set loops=N > Env > None (infinite)
+    raw_loops = (
+        cli_loops
+        or (os.getenv("INPUT_LOOP_COUNT") or "").strip()
+        or tg_settings.get("loops")
+        or (os.getenv("STREAM_LOOPS") or "").strip()
+    )
+    loops: int | None = None
+    if raw_loops is not None and str(raw_loops).strip() != "":
+        norm_loops = str(raw_loops).strip().lower()
+        if norm_loops not in {"0", "inf", "infinite", "unlimited", "none"}:
+            if not norm_loops.isdigit() or int(norm_loops) < 1:
+                raise ValueError(f"Invalid loop count '{raw_loops}'. Use a positive integer like 2.")
+            loops = int(norm_loops)
+
+    # Priority for duration cap: CLI/workflow_dispatch > Telegram /set > Secret/Env > Default
     env_dispatch_duration = (os.getenv("INPUT_DURATION_SECONDS") or "").strip()
     env_secret_duration = (os.getenv("STREAM_DURATION_SECONDS") or "").strip()
     tg_duration = tg_settings.get("duration_seconds")
@@ -212,6 +231,9 @@ def resolve_runtime_config(
         duration_seconds = parse_duration(tg_duration)
     elif env_secret_duration:
         duration_seconds = parse_duration(env_secret_duration)
+    elif loops is not None:
+        # When finite loops (e.g. 2x) are requested without explicit duration, allow up to 5.5h safety cap
+        duration_seconds = MAX_DURATION_SECONDS
     else:
         duration_seconds = DEFAULT_DURATION_SECONDS
 
@@ -250,6 +272,7 @@ def resolve_runtime_config(
 
     return {
         "duration_seconds": duration_seconds,
+        "loops": loops,
         "dry_run": dry_run,
         "copy_codec": copy_codec,
         "video_bitrate": video_bitrate,
@@ -263,6 +286,7 @@ def run_stream(
     input_path: Path,
     meta_path: Path,
     cli_duration: str | None = None,
+    cli_loops: str | None = None,
     cli_dry_run: bool = False,
 ) -> int:
     meta = load_meta(meta_path)
@@ -275,10 +299,16 @@ def run_stream(
     if not input_path.exists() or input_path.stat().st_size <= 0:
         raise RuntimeError(f"Input video '{input_path}' is missing or empty.")
 
-    cfg = resolve_runtime_config(meta, cli_duration=cli_duration, cli_dry_run=cli_dry_run)
+    cfg = resolve_runtime_config(
+        meta,
+        cli_duration=cli_duration,
+        cli_loops=cli_loops,
+        cli_dry_run=cli_dry_run,
+    )
     targets: list[StreamTarget] = cfg["targets"]
     dry_run: bool = cfg["dry_run"]
     duration_seconds: int = cfg["duration_seconds"]
+    loops: int | None = cfg["loops"]
     copy_codec: bool = cfg["copy_codec"]
     video_bitrate: str = cfg["video_bitrate"]
     preset: str = cfg["preset"]
@@ -303,11 +333,12 @@ def run_stream(
         if copy_codec
         else f"x264 ({preset}, {video_bitrate})"
     )
+    loop_desc = f"{loops}x" if loops else f"continuous ({format_duration(duration_seconds)})"
 
     print(
         f"[stream] Video: {video_name} ({size_mb:.1f} MB) | "
         f"Targets: {', '.join(channel_labels)} | "
-        f"Duration: {format_duration(duration_seconds)} | Mode: {mode_label} | Dry-run: {dry_run}"
+        f"Loop: {loop_desc} | Mode: {mode_label} | Dry-run: {dry_run}"
     )
 
     notify_started(
@@ -317,6 +348,7 @@ def run_stream(
         duration_seconds=duration_seconds,
         mode_label=mode_label,
         selection_reason=selection_reason,
+        loops=loops,
         dry_run=dry_run,
     )
 
@@ -344,6 +376,7 @@ def run_stream(
             video_bitrate=video_bitrate,
             preset=preset,
             has_audio=has_audio,
+            loops=loops,
             dry_run=True,
         )
         print("[stream] Running 3-second FFmpeg dry-run verification...")
@@ -373,12 +406,13 @@ def run_stream(
             video_bitrate=video_bitrate,
             preset=preset,
             has_audio=has_audio,
+            loops=loops,
             dry_run=False,
         )
 
         # Print sanitized command (never log raw stream keys)
         sanitized_cmd = sanitize_text(" ".join(cmd), targets)
-        print(f"[stream] Launching FFmpeg ({format_duration(remaining)} remaining): {sanitized_cmd}")
+        print(f"[stream] Launching FFmpeg ({format_duration(remaining)} cap): {sanitized_cmd}")
 
         attempt_started = time.monotonic()
         recent_lines: deque[str] = deque(maxlen=25)
@@ -406,8 +440,8 @@ def run_stream(
         if stop_requested:
             break
 
-        if return_code == 0 and remaining_after <= 20:
-            print("[stream] FFmpeg finished scheduled duration cleanly.")
+        if return_code == 0 and (loops is not None or remaining_after <= 20):
+            print("[stream] FFmpeg finished scheduled stream cleanly.")
             break
 
         # FFmpeg stopped unexpectedly or before target duration
@@ -453,6 +487,7 @@ def main() -> int:
     parser.add_argument("--input", default="input_video.mp4", help="Input MP4 file path")
     parser.add_argument("--meta", default="stream_meta.json", help="Metadata JSON path")
     parser.add_argument("--duration", default=None, help="Override stream duration (e.g. 14400 or 4h)")
+    parser.add_argument("--loops", default=None, help="Number of times to loop video (e.g. 2)")
     parser.add_argument("--dry-run", action="store_true", help="Verify FFmpeg without streaming live")
     args = parser.parse_args()
 
@@ -461,6 +496,7 @@ def main() -> int:
             input_path=Path(args.input),
             meta_path=Path(args.meta),
             cli_duration=args.duration,
+            cli_loops=args.loops,
             cli_dry_run=args.dry_run,
         )
     except Exception as exc:

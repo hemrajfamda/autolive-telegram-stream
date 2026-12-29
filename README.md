@@ -56,14 +56,16 @@ On every scheduled run, your Telegram group automatically receives:
   *(Your live link becomes `https://www.twitch.tv/your_twitch_username` automatically!)*
 
 ### 4. Upload Your Video to Telegram
-- **Option A (Direct Telegram Upload — up to 20 MB):** Send an `.mp4` clip (e.g., 2–10 min loop clip <= 20 MB). FFmpeg loops it seamlessly for 4+ hours. *(Tip: Pin your main video in the group as a permanent backup!)*
-- **Option B (Large 1-hour+ Videos > 20 MB):** Paste a **Google Drive share link** (set sharing to *"Anyone with the link"*) or a direct `.mp4` URL in the Telegram group. No extra API keys required!
+- **Option A (Direct Telegram Upload — up to 20 MB):** Send an `.mp4` clip (e.g., 2–10 min loop clip <= 20 MB). FFmpeg loops it seamlessly! *(Tip: Pin your main video in the group as a permanent backup.)*
+- **Option B (Large Videos > 20 MB, e.g. 300 MB–2 GB, 0 extra secrets):** Upload the video to **Google Drive** (set sharing to *"Anyone with the link"*) and paste that link in the Telegram group.
+- **Option C (Direct 300 MB+ upload inside Telegram):** Telegram Bot API caps direct downloads at 20 MB; if you want to upload 300 MB–2 GB files directly in Telegram chat without Google Drive, add optional `TG_API_ID` and `TG_API_HASH` (from `https://my.telegram.org`) to GitHub Secrets (no phone OTP or session string needed!).
 
 ### 5. Control Everything From Telegram
 Send commands in your Telegram group anytime before a scheduled run:
 - Reply `/live` or `/select` to an older video → switches today's stream to that video.
 - `/video #2` or `/video <name>` or `/video latest` → picks among recent videos.
-- `/set duration=5h` → sets duration (`4h`, `90m`, or seconds up to `19800`).
+- `/set loops=2` → plays the video **2 times** in a loop and stops automatically (`loops=infinite` to switch back to time-based loop).
+- `/set duration=5h` → sets max duration (`4h`, `90m`, or seconds up to `19800`).
 - `/set channels=youtube` or `/set channels=twitch` or `/set channels=all` → picks active platforms/channels.
 - `/set copy=true` / `/set bitrate=3000k` → toggles stream copy or video bitrate.
 - `/pause` / `/resume` → pauses or resumes daily streams.

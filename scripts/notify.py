@@ -109,15 +109,17 @@ def notify_started(
     duration_seconds: int,
     mode_label: str,
     selection_reason: str,
+    loops: int | None = None,
     dry_run: bool = False,
 ) -> bool:
     prefix = "🧪 <b>DRY RUN — STREAM READY</b>" if dry_run else "🔴 <b>LIVE STREAM STARTED</b>"
     links_block = format_target_links_html(targets) if targets else "• <i>Dry-Run (no RTMP keys set)</i>"
+    loop_text = f"{loops}x (auto-stop after {loops} plays)" if loops else f"Continuous ({format_duration(duration_seconds)})"
     msg = (
         f"{prefix}\n"
         f"🎬 <b>Video:</b> <code>{html.escape(video_name)}</code> ({size_mb:.1f} MB)\n"
         f"🔗 <b>Live Links:</b>\n{links_block}\n"
-        f"⏱️ <b>Scheduled Duration:</b> {html.escape(format_duration(duration_seconds))} ({duration_seconds}s)\n"
+        f"🔁 <b>Loop:</b> {html.escape(loop_text)}\n"
         f"⚙️ <b>Mode:</b> {html.escape(mode_label)}\n"
         f"🎯 <b>Selection:</b> {html.escape(selection_reason)}\n"
         f"🕒 <b>Started:</b> {html.escape(format_ist())}"
