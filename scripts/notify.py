@@ -53,6 +53,9 @@ def send_telegram_message(
         if not resp.ok:
             print(f"[notify] Telegram API returned {resp.status_code}: {resp.text}")
             return False
+        data = resp.json()
+        msg_id = (data.get("result") or {}).get("message_id")
+        print(f"[notify] Telegram message delivered (message_id={msg_id}).")
         return True
     except requests.RequestException as exc:
         print(f"[notify] Failed to send Telegram notification: {exc}")

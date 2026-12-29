@@ -115,6 +115,7 @@ def _fetch_updates_and_pinned(token: str, chat_id: str, offset: int | None) -> t
 
     max_update_id: int | None = None
     messages: list[dict[str, Any]] = []
+    other_chats_count = 0
 
     for upd in updates:
         uid = int(upd["update_id"])
@@ -127,21 +128,30 @@ def _fetch_updates_and_pinned(token: str, chat_id: str, offset: int | None) -> t
             or upd.get("channel_post")
             or upd.get("edited_channel_post")
         )
-        if not msg or not _chat_matches(msg.get("chat"), chat_id):
+        if not msg:
+            continue
+        if not _chat_matches(msg.get("chat"), chat_id):
+            other_chats_count += 1
             continue
         messages.append(_normalize_bot_message(msg))
 
-    # Also inspect pinned message via getChat so a pinned video survives >7-day cache gaps
+    # Also inspect pinned message via getChat so a pinned video or link survives >7-day cache gaps
+    pinned_found = False
     try:
         chat_info = _bot_api(token, "getChat", {"chat_id": chat_id})
         pinned = chat_info.get("pinned_message")
         if isinstance(pinned, dict) and pinned.get("message_id"):
             pinned_norm = _normalize_bot_message(pinned)
-            if pinned_norm["is_video"] and all(m["id"] != pinned_norm["id"] for m in messages):
+            if all(m["id"] != pinned_norm["id"] for m in messages):
                 messages.insert(0, pinned_norm)
+                pinned_found = True
     except Exception as exc:
         print(f"[fetch] Note: could not check pinned message: {exc}")
 
+    print(
+        f"[fetch] Telegram scan: {len(updates)} total updates, {len(messages)} in target chat "
+        f"({other_chats_count} in other chats), pinned_added={pinned_found}."
+    )
     messages.sort(key=lambda m: m["id"])
     return messages, max_update_id
 
