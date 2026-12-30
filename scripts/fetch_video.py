@@ -257,13 +257,16 @@ def _download_via_bot_mtproto(
                     flush=True,
                 )
 
+        print(f"[fetch] Connecting Bot MTProto client for '{filename}'...", flush=True)
         client = TelegramClient(MemorySession(), api_id, api_hash)
-        await client.start(bot_token=bot_token)
+        await asyncio.wait_for(client.start(bot_token=bot_token), timeout=45)
         try:
-            entity = await client.get_entity(chat_ref)
-            msg = await client.get_messages(entity, ids=message_id)
+            print(f"[fetch] Resolving chat & message #{message_id}...", flush=True)
+            entity = await asyncio.wait_for(client.get_entity(chat_ref), timeout=30)
+            msg = await asyncio.wait_for(client.get_messages(entity, ids=message_id), timeout=30)
             if not msg or not msg.media:
                 raise RuntimeError(f"Bot MTProto could not find message #{message_id} in {chat_id}.")
+            print(f"[fetch] Starting MTProto download of '{filename}'...", flush=True)
             downloaded = await client.download_media(msg, file=str(part_path), progress_callback=progress)
             if not downloaded or not Path(downloaded).exists():
                 raise RuntimeError(f"Bot MTProto download failed for '{filename}'.")

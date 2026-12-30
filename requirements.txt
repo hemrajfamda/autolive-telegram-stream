@@ -1,3 +1,4 @@
 requests==2.34.2
 python-dotenv==1.2.5
 telethon==1.46.0
+cryptg==0.6.1
