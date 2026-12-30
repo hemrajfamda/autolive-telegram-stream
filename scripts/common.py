@@ -549,13 +549,21 @@ def parse_telegram_commands(
             _apply_caption_to_settings(cap_meta, settings)
             continue
 
+        reply_id = msg.get("reply_to_msg_id")
         if not text.startswith("/"):
+            if reply_id and int(reply_id) in videos_by_msg_id and text:
+                selected_msg_id = int(reply_id)
+                selection_reason = "Selected via reply with metadata"
+                cap_meta = parse_caption_metadata(text)
+                videos_by_msg_id[selected_msg_id]["caption_meta"] = cap_meta
+                _apply_caption_to_settings(cap_meta, settings)
+            elif text.lower().startswith("title:"):
+                _apply_caption_to_settings(parse_caption_metadata(text), settings)
             continue
 
         parts = text.split(None, 1)
         cmd = parts[0].split("@", 1)[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
-        reply_id = msg.get("reply_to_msg_id")
 
         if cmd == "/help":
             help_requested = True
@@ -586,6 +594,9 @@ def parse_telegram_commands(
                 selected_thumbnail = images_by_msg_id[int(reply_id)]
 
         elif cmd == "/title" and arg:
+            if reply_id and int(reply_id) in videos_by_msg_id:
+                selected_msg_id = int(reply_id)
+                selection_reason = "Selected via reply (/title)"
             settings["title"] = arg
 
         elif cmd in {"/desc", "/description"} and arg:

@@ -91,6 +91,15 @@ class TestAutoLive(unittest.TestCase):
         )
         self.assertIsNone(res2["selected_thumbnail"])
 
+        # Plain-text reply to video sets title and selects video
+        res3 = parse_telegram_commands(
+            [{"id": 5, "text": "My Gaming Live Night #gaming", "is_video": False, "is_image": False, "filename": "", "size": 0, "reply_to_msg_id": 1, "is_bot": False}],
+            initial_state=res2,
+        )
+        self.assertEqual(res3["selected_video"]["message_id"], 1)
+        self.assertEqual(res3["settings"]["title"], "My Gaming Live Night #gaming")
+        self.assertEqual(res3["settings"]["hashtags"], ["#gaming"])
+
     def test_sanitize_text_masks_keys(self) -> None:
         targets = parse_stream_targets(
             yt_stream_key="@MainYT=yt-secret-key-9876",
