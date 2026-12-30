@@ -15,6 +15,7 @@ venv/
 # Downloaded / Runtime artifacts
 input_video.mp4
 *.mp4
+thumbnail.jpg
 stream_meta.json
 state.json
 .autolive_error_sent

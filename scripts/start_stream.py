@@ -1,16 +1,19 @@
-"""FFmpeg looping & multi-channel RTMP streaming engine for AutoLive."""
+"""FFmpeg looping, auto-duration math, thumbnail extraction, YouTube metadata, & RTMP streaming."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections import deque
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +29,8 @@ from scripts.common import (  # noqa: E402
     VALID_X264_PRESETS,
     StreamTarget,
     format_duration,
+    format_ist,
+    now_ist,
     parse_bool,
     parse_duration,
     parse_stream_targets,
@@ -34,34 +39,37 @@ from scripts.common import (  # noqa: E402
 from scripts.notify import (  # noqa: E402
     notify_ended,
     notify_error,
+    notify_heartbeat,
     notify_paused,
     notify_started,
     notify_warning,
 )
+from scripts.youtube_meta import apply_youtube_metadata, extract_thumbnail  # noqa: E402
 
 load_dotenv()
 
-DEFAULT_VIDEO_BITRATE = "2500k"
+DEFAULT_VIDEO_BITRATE = "3000k"
 DEFAULT_PRESET = "veryfast"
 MAX_CONSECUTIVE_FAILURES = 8
+HEARTBEAT_INTERVAL_SECONDS = 3600  # 1 hour
 
 
 def _double_bitrate(bitrate: str) -> str:
-    """Compute 2x bufsize from bitrate string like '2500k' -> '5000k'."""
+    """Compute 2x bufsize from bitrate string like '3000k' -> '6000k'."""
     match = re.fullmatch(r"(\d+)([kKmM])", bitrate.strip())
     if not match:
-        return "5000k"
+        return "6000k"
     return f"{int(match.group(1)) * 2}{match.group(2).lower()}"
 
 
 def probe_media(input_path: Path) -> dict[str, Any]:
-    """Inspect input MP4 streams using ffprobe."""
+    """Inspect input MP4 streams, duration, and resolution using ffprobe."""
     cmd = [
         "ffprobe",
         "-v",
         "error",
         "-show_entries",
-        "stream=codec_type,codec_name,width,height",
+        "format=duration:stream=codec_type,codec_name,width,height",
         "-of",
         "json",
         str(input_path),
@@ -72,15 +80,31 @@ def probe_media(input_path: Path) -> dict[str, Any]:
 
     data = json.loads(proc.stdout or "{}")
     streams = data.get("streams", [])
-    has_video = any(s.get("codec_type") == "video" for s in streams)
+    fmt = data.get("format", {})
+
+    video_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
     has_audio = any(s.get("codec_type") == "audio" for s in streams)
 
-    if not has_video:
+    if not video_stream:
         raise RuntimeError(f"Input file '{input_path.name}' does not contain a video stream.")
 
+    try:
+        duration_seconds = float(fmt.get("duration") or 0.0)
+    except (TypeError, ValueError):
+        duration_seconds = 0.0
+
+    width = int(video_stream.get("width") or 0)
+    height = int(video_stream.get("height") or 0)
+    resolution = f"{width}x{height}" if width and height else ""
+    orientation = "Vertical 9:16" if height > width else ("Horizontal 16:9" if width > height else "")
+
     return {
-        "has_video": has_video,
+        "has_video": True,
         "has_audio": has_audio,
+        "duration_seconds": duration_seconds,
+        "width": width,
+        "height": height,
+        "resolution": f"{resolution} ({orientation})".strip() if resolution and orientation else resolution,
         "streams": streams,
     }
 
@@ -96,7 +120,10 @@ def build_ffmpeg_command(
     loops: int | None = None,
     dry_run: bool = False,
 ) -> list[str]:
-    """Construct the FFmpeg command for single or multi-channel RTMP streaming."""
+    """Construct the FFmpeg command for single or multi-channel RTMP streaming.
+
+    Preserves source aspect ratio (16:9 horizontal or 9:16 vertical) without distortion.
+    """
     stream_loop_val = str(max(0, int(loops) - 1)) if (loops is not None and loops >= 1) else "-1"
     cmd: list[str] = [
         "ffmpeg",
@@ -127,14 +154,12 @@ def build_ffmpeg_command(
     effective_duration = 3 if dry_run else int(duration_seconds)
     cmd.extend(["-t", str(effective_duration)])
 
-    # Stream mapping
     cmd.extend(["-map", "0:v:0"])
     if need_silent_audio:
         cmd.extend(["-map", "1:a:0", "-shortest"])
     elif has_audio:
         cmd.extend(["-map", "0:a:0"])
 
-    # Codec settings
     if copy_codec:
         cmd.extend(["-c:v", "copy", "-c:a", "copy"])
     else:
@@ -203,7 +228,6 @@ def resolve_runtime_config(
 ) -> dict[str, Any]:
     tg_settings = meta.get("settings") or {}
 
-    # Priority for loop count: CLI/workflow_dispatch > Telegram /set loops=N > Env > None (infinite)
     raw_loops = (
         cli_loops
         or (os.getenv("INPUT_LOOP_COUNT") or "").strip()
@@ -218,7 +242,6 @@ def resolve_runtime_config(
                 raise ValueError(f"Invalid loop count '{raw_loops}'. Use a positive integer like 2.")
             loops = int(norm_loops)
 
-    # Priority for duration cap: CLI/workflow_dispatch > Telegram /set > Secret/Env > Default
     env_dispatch_duration = (os.getenv("INPUT_DURATION_SECONDS") or "").strip()
     env_secret_duration = (os.getenv("STREAM_DURATION_SECONDS") or "").strip()
     tg_duration = tg_settings.get("duration_seconds")
@@ -232,12 +255,12 @@ def resolve_runtime_config(
     elif env_secret_duration:
         duration_seconds = parse_duration(env_secret_duration)
     elif loops is not None:
-        # When finite loops (e.g. 2x) are requested without explicit duration, allow up to 5.5h safety cap
         duration_seconds = MAX_DURATION_SECONDS
     else:
         duration_seconds = DEFAULT_DURATION_SECONDS
 
     dry_run = cli_dry_run or parse_bool(os.getenv("DRY_RUN"), default=False)
+    test_notice = parse_bool(os.getenv("INPUT_TEST_NOTICE"), default=False)
 
     copy_codec = (
         bool(tg_settings["copy_codec"])
@@ -259,10 +282,14 @@ def resolve_runtime_config(
     if preset not in VALID_X264_PRESETS:
         preset = DEFAULT_PRESET
 
-    channel_filter = tg_settings.get("channels") or os.getenv("STREAM_CHANNELS")
+    channel_filter = (
+        (os.getenv("INPUT_CHANNELS") or "").strip()
+        or tg_settings.get("channels")
+        or os.getenv("STREAM_CHANNELS")
+    )
 
     targets = parse_stream_targets(
-        yt_stream_key=os.getenv("YT_STREAM_KEY"),
+        yt_stream_key=os.getenv("YT_STREAM_KEY") or os.getenv("STREAM_KEY"),
         twitch_stream_key=os.getenv("TWITCH_STREAM_KEY"),
         multistream_rtmp_url=os.getenv("MULTISTREAM_RTMP_URL"),
         channel_filter=channel_filter,
@@ -274,12 +301,57 @@ def resolve_runtime_config(
         "duration_seconds": duration_seconds,
         "loops": loops,
         "dry_run": dry_run,
+        "test_notice": test_notice,
         "copy_codec": copy_codec,
         "video_bitrate": video_bitrate,
         "preset": preset,
         "channel_filter": channel_filter,
+        "title": tg_settings.get("title"),
+        "description": tg_settings.get("description"),
+        "hashtags": tg_settings.get("hashtags") or [],
         "targets": targets,
     }
+
+
+def _write_github_step_summary(
+    video_name: str,
+    size_mb: float,
+    video_duration: float,
+    resolution: str,
+    targets: list[StreamTarget],
+    duration_seconds: int,
+    loops: int | None,
+    calculated_loops: int | None,
+    title: str | None,
+    yt_meta_status: str,
+) -> None:
+    summary_file = os.getenv("GITHUB_STEP_SUMMARY")
+    if not summary_file:
+        return
+    start_dt = now_ist()
+    end_dt = start_dt + timedelta(seconds=duration_seconds)
+    loop_str = f"{loops}x (explicit)" if loops else (f"~{calculated_loops}x (auto)" if calculated_loops else "Continuous")
+    channels_str = ", ".join(f"{t.label} ({t.watch_url or t.platform})" for t in targets) or "Dry-Run"
+
+    md = (
+        "## AutoLive Stream Summary\n\n"
+        "| Field | Value |\n"
+        "|---|---|\n"
+        f"| **Video** | `{video_name}` ({size_mb:.1f} MB) |\n"
+        f"| **Clip Duration / Resolution** | {format_duration(int(round(video_duration)))} · {resolution or 'N/A'} |\n"
+        f"| **Loop Plan** | {loop_str} |\n"
+        f"| **Scheduled Cap** | {format_duration(duration_seconds)} |\n"
+        f"| **Start (IST)** | {format_ist(start_dt)} |\n"
+        f"| **Scheduled End (IST)** | {format_ist(end_dt)} |\n"
+        f"| **Channels** | {channels_str} |\n"
+        f"| **Title** | {title or '(Default)'} |\n"
+        f"| **YouTube API Metadata** | {yt_meta_status} |\n"
+    )
+    try:
+        with Path(summary_file).open("a", encoding="utf-8") as fh:
+            fh.write(md + "\n")
+    except OSError as exc:
+        print(f"[stream] Warning: could not write GITHUB_STEP_SUMMARY: {exc}")
 
 
 def run_stream(
@@ -307,11 +379,15 @@ def run_stream(
     )
     targets: list[StreamTarget] = cfg["targets"]
     dry_run: bool = cfg["dry_run"]
+    test_notice: bool = cfg["test_notice"]
     duration_seconds: int = cfg["duration_seconds"]
     loops: int | None = cfg["loops"]
     copy_codec: bool = cfg["copy_codec"]
     video_bitrate: str = cfg["video_bitrate"]
     preset: str = cfg["preset"]
+    title: str | None = cfg["title"]
+    description: str | None = cfg["description"]
+    hashtags: list[str] = cfg["hashtags"]
 
     if not targets and not dry_run:
         raise RuntimeError(
@@ -320,8 +396,21 @@ def run_stream(
 
     probe_info = probe_media(input_path)
     has_audio = bool(probe_info["has_audio"])
+    video_duration = float(probe_info.get("duration_seconds") or 0.0)
+    resolution = str(probe_info.get("resolution") or "")
+
     if not has_audio:
         print("[stream] Input video has no audio track; injecting silent stereo AAC track.")
+
+    calculated_loops: int | None = None
+    if loops is None and video_duration > 0:
+        calculated_loops = max(1, math.ceil(duration_seconds / video_duration))
+
+    # Thumbnail: use Telegram custom banner if sent, else extract sharp frame at 15%
+    thumb_path_str = meta.get("thumbnail_path")
+    thumb_path = Path(thumb_path_str) if thumb_path_str and Path(thumb_path_str).exists() else None
+    if thumb_path is None:
+        thumb_path = extract_thumbnail(input_path, input_path.parent / "thumbnail.jpg", video_duration)
 
     video_name = meta.get("video_filename") or input_path.name
     size_mb = input_path.stat().st_size / (1024 * 1024)
@@ -333,12 +422,15 @@ def run_stream(
         if copy_codec
         else f"x264 ({preset}, {video_bitrate})"
     )
-    loop_desc = f"{loops}x" if loops else f"continuous ({format_duration(duration_seconds)})"
+    loop_desc = (
+        f"{loops}x"
+        if loops
+        else (f"~{calculated_loops}x ({format_duration(duration_seconds)})" if calculated_loops else format_duration(duration_seconds))
+    )
 
     print(
-        f"[stream] Video: {video_name} ({size_mb:.1f} MB) | "
-        f"Targets: {', '.join(channel_labels)} | "
-        f"Loop: {loop_desc} | Mode: {mode_label} | Dry-run: {dry_run}"
+        f"[stream] Video: {video_name} ({size_mb:.1f} MB, {video_duration:.1f}s, {resolution}) | "
+        f"Targets: {', '.join(channel_labels)} | Loop: {loop_desc} | Mode: {mode_label} | Dry-run: {dry_run}"
     )
 
     notify_started(
@@ -349,6 +441,12 @@ def run_stream(
         mode_label=mode_label,
         selection_reason=selection_reason,
         loops=loops,
+        calculated_loops=calculated_loops,
+        video_duration=video_duration,
+        resolution=resolution,
+        title=title,
+        thumbnail_path=thumb_path,
+        test_notice=test_notice,
         dry_run=dry_run,
     )
 
@@ -385,11 +483,39 @@ def run_stream(
             err_tail = sanitize_text(proc.stderr.strip()[-1000:], targets)
             raise RuntimeError(f"Dry-run FFmpeg verification failed: {err_tail}")
         runtime = int(time.monotonic() - stream_started_at)
-        notify_ended(video_name=video_name, runtime_seconds=runtime, targets=targets, dry_run=True)
+        _write_github_step_summary(
+            video_name, size_mb, video_duration, resolution, targets,
+            duration_seconds, loops, calculated_loops, title, "Dry-run skipped",
+        )
+        notify_ended(video_name=video_name, runtime_seconds=runtime, targets=targets, test_notice=test_notice, dry_run=True)
         print("[stream] Dry-run verification succeeded!")
         return 0
 
+    # Background YouTube Data API v3 metadata/thumbnail sync once RTMP broadcast becomes active
+    has_youtube = any(t.platform == "youtube" for t in targets)
+    yt_meta_status = "Not a YouTube run"
+    if has_youtube:
+        def _sync_yt() -> None:
+            nonlocal yt_meta_status
+            time.sleep(15)
+            if stop_requested:
+                return
+            res = apply_youtube_metadata(
+                title=title,
+                description=description,
+                hashtags=hashtags,
+                thumbnail_path=thumb_path,
+            )
+            yt_meta_status = (
+                f"Applied ({res.get('watch_url')})"
+                if res.get("applied")
+                else str(res.get("reason") or "Skipped")
+            )
+
+        threading.Thread(target=_sync_yt, daemon=True).start()
+
     deadline = stream_started_at + duration_seconds
+    next_heartbeat = stream_started_at + HEARTBEAT_INTERVAL_SECONDS
     consecutive_failures = 0
 
     while not stop_requested:
@@ -410,7 +536,6 @@ def run_stream(
             dry_run=False,
         )
 
-        # Print sanitized command (never log raw stream keys)
         sanitized_cmd = sanitize_text(" ".join(cmd), targets)
         print(f"[stream] Launching FFmpeg ({format_duration(remaining)} cap): {sanitized_cmd}")
 
@@ -431,6 +556,14 @@ def run_stream(
             if clean_line:
                 recent_lines.append(clean_line)
                 print(f"[ffmpeg] {clean_line}", flush=True)
+            now_m = time.monotonic()
+            if now_m >= next_heartbeat and (deadline - now_m) > 300:
+                next_heartbeat = now_m + HEARTBEAT_INTERVAL_SECONDS
+                notify_heartbeat(
+                    video_name=video_name,
+                    elapsed_seconds=int(now_m - stream_started_at),
+                    remaining_seconds=int(deadline - now_m),
+                )
 
         return_code = active_proc.wait()
         active_proc = None
@@ -444,7 +577,6 @@ def run_stream(
             print("[stream] FFmpeg finished scheduled stream cleanly.")
             break
 
-        # FFmpeg stopped unexpectedly or before target duration
         if attempt_elapsed >= 60:
             consecutive_failures = 0
         else:
@@ -477,7 +609,17 @@ def run_stream(
         time.sleep(sleep_secs)
 
     total_runtime = int(time.monotonic() - stream_started_at)
-    notify_ended(video_name=video_name, runtime_seconds=total_runtime, targets=targets, dry_run=False)
+    _write_github_step_summary(
+        video_name, size_mb, video_duration, resolution, targets,
+        duration_seconds, loops, calculated_loops, title, yt_meta_status,
+    )
+    notify_ended(
+        video_name=video_name,
+        runtime_seconds=total_runtime,
+        targets=targets,
+        test_notice=test_notice,
+        dry_run=False,
+    )
     print(f"[stream] Stream finished. Total runtime: {format_duration(total_runtime)}")
     return 0
 
@@ -486,7 +628,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run FFmpeg looped multistream.")
     parser.add_argument("--input", default="input_video.mp4", help="Input MP4 file path")
     parser.add_argument("--meta", default="stream_meta.json", help="Metadata JSON path")
-    parser.add_argument("--duration", default=None, help="Override stream duration (e.g. 14400 or 4h)")
+    parser.add_argument("--duration", default=None, help="Override stream duration (e.g. 14400 or 04:00)")
     parser.add_argument("--loops", default=None, help="Number of times to loop video (e.g. 2)")
     parser.add_argument("--dry-run", action="store_true", help="Verify FFmpeg without streaming live")
     args = parser.parse_args()

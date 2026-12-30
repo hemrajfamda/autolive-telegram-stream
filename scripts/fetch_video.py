@@ -18,8 +18,14 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from scripts.common import get_telegram_chat_id, parse_telegram_commands  # noqa: E402
-from scripts.notify import notify_error  # noqa: E402
+from scripts.common import (  # noqa: E402
+    TELEGRAM_COMMANDS_HELP,
+    get_telegram_api_credentials,
+    get_telegram_bot_token,
+    get_telegram_chat_id,
+    parse_telegram_commands,
+)
+from scripts.notify import notify_error, send_telegram_message  # noqa: E402
 
 load_dotenv()
 
@@ -68,6 +74,26 @@ def _extract_bot_mp4_info(msg: dict[str, Any]) -> tuple[bool, str | None, str, i
     return False, None, "", 0
 
 
+def _extract_bot_image_info(msg: dict[str, Any]) -> tuple[bool, str | None, str, int]:
+    """Return (is_image, file_id, filename, size_bytes) for custom thumbnail/banner uploads."""
+    msg_id = msg.get("message_id", 0)
+
+    photos = msg.get("photo")
+    if isinstance(photos, list) and photos:
+        best = photos[-1]
+        if isinstance(best, dict) and best.get("file_id"):
+            return True, best["file_id"], f"banner_{msg_id}.jpg", int(best.get("file_size") or 0)
+
+    doc = msg.get("document")
+    if isinstance(doc, dict) and doc.get("file_id"):
+        mime = (doc.get("mime_type") or "").lower()
+        fname = doc.get("file_name") or ""
+        if mime in {"image/jpeg", "image/png", "image/webp"} or fname.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+            return True, doc["file_id"], fname or f"banner_{msg_id}.jpg", int(doc.get("file_size") or 0)
+
+    return False, None, "", 0
+
+
 def _chat_matches(msg_chat: dict[str, Any] | None, target_chat_id: str) -> bool:
     if not msg_chat:
         return False
@@ -82,6 +108,12 @@ def _chat_matches(msg_chat: dict[str, Any] | None, target_chat_id: str) -> bool:
 
 def _normalize_bot_message(msg: dict[str, Any]) -> dict[str, Any]:
     is_video, file_id, filename, size = _extract_bot_mp4_info(msg)
+    is_image = False
+    if not is_video:
+        is_image, img_fid, img_name, img_size = _extract_bot_image_info(msg)
+        if is_image:
+            file_id, filename, size = img_fid, img_name, img_size
+
     reply_msg = msg.get("reply_to_message") or {}
     from_user = msg.get("from") or {}
     text = msg.get("text") or msg.get("caption") or ""
@@ -89,6 +121,7 @@ def _normalize_bot_message(msg: dict[str, Any]) -> dict[str, Any]:
         "id": int(msg["message_id"]),
         "text": text,
         "is_video": is_video,
+        "is_image": is_image,
         "source_type": "telegram_file",
         "file_id": file_id,
         "url": None,
@@ -192,14 +225,13 @@ def _download_via_bot_mtproto(
     from telethon import TelegramClient
     from telethon.sessions import MemorySession
 
-    raw_api_id = (os.getenv("TG_API_ID") or "").strip()
-    api_hash = (os.getenv("TG_API_HASH") or "").strip()
+    raw_api_id, api_hash = get_telegram_api_credentials()
     if not raw_api_id.isdigit() or not api_hash:
         raise RuntimeError(
             f"Video '{filename}' is {expected_size / (1024**2):.1f} MB (Telegram Bot API limit is 20 MB). "
             "Either:\n"
-            "1) Upload the 300 MB video to Google Drive ('Anyone with the link') and paste that link in the Telegram group (0 extra secrets!), OR\n"
-            "2) Add TG_API_ID and TG_API_HASH to GitHub Secrets so your Bot can download up to 2 GB directly from Telegram."
+            "1) Upload the video to Google Drive ('Anyone with the link') and paste that link in Telegram, OR\n"
+            "2) Add API_ID and API_HASH (or TG_API_ID / TG_API_HASH) to GitHub Secrets."
         )
 
     api_id = int(raw_api_id)
@@ -390,7 +422,7 @@ def fetch_video_and_settings(
     meta_path: Path,
     state_path: Path = DEFAULT_STATE_PATH,
 ) -> dict[str, Any]:
-    token = (os.getenv("TG_BOT_TOKEN") or "").strip()
+    token = get_telegram_bot_token()
     chat_id = get_telegram_chat_id()
 
     missing = [
@@ -406,20 +438,25 @@ def fetch_video_and_settings(
     messages, max_uid = _fetch_updates_and_pinned(token, chat_id, offset)
     resolved = parse_telegram_commands(messages, initial_state=state)
 
+    if resolved.get("help_requested"):
+        send_telegram_message(TELEGRAM_COMMANDS_HELP, bot_token=token, chat_id=chat_id)
+
     settings = resolved["settings"]
     selected = resolved["selected_video"]
+    selected_thumb = resolved.get("selected_thumbnail")
 
     if not selected and not settings.get("paused"):
         diag = _diagnose_bot_visibility(token, chat_id)
         raise RuntimeError(
             f"No MP4 video or video link found in Telegram chat. {diag} "
-            "After making the Bot Admin, re-send an MP4 video (<=20 MB) or Google Drive link (or Pin it)."
+            "After making the Bot Admin, re-send an MP4 video or Google Drive link (or Pin it)."
         )
 
     new_state = {
         "last_update_id": max_uid if max_uid is not None else last_uid,
         "videos": resolved["videos"],
         "selected_msg_id": resolved["selected_msg_id"],
+        "selected_thumbnail": selected_thumb,
         "selection_reason": resolved["selection_reason"],
         "settings": resolved["settings"],
     }
@@ -463,6 +500,25 @@ def fetch_video_and_settings(
     else:
         raise RuntimeError(f"Selected video '{filename}' has neither file_id nor url.")
 
+    # Optional custom banner/thumbnail sent in Telegram
+    custom_thumb_path: str | None = None
+    if isinstance(selected_thumb, dict) and selected_thumb.get("file_id"):
+        thumb_dest = output_path.parent / "thumbnail.jpg"
+        try:
+            _download_telegram_file(
+                token=token,
+                chat_id=chat_id,
+                message_id=int(selected_thumb.get("message_id") or 0),
+                file_id=str(selected_thumb["file_id"]),
+                filename=str(selected_thumb.get("filename") or "thumbnail.jpg"),
+                expected_size=int(selected_thumb.get("size") or 0),
+                output_path=thumb_dest,
+            )
+            custom_thumb_path = str(thumb_dest)
+            print(f"[fetch] Downloaded custom Telegram banner to {thumb_dest}")
+        except Exception as exc:
+            print(f"[fetch] Warning: could not download custom banner ({exc}); will extract frame from video.")
+
     meta = {
         "paused": False,
         "video_filename": filename,
@@ -470,6 +526,7 @@ def fetch_video_and_settings(
         "video_size_bytes": actual_size,
         "selection_reason": resolved["selection_reason"],
         "total_videos_found": resolved["total_videos_found"],
+        "thumbnail_path": custom_thumb_path,
         "settings": settings,
     }
     meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")

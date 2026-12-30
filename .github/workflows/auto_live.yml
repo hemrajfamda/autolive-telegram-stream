@@ -6,29 +6,35 @@ on:
     # GitHub Actions cron runs in UTC.
     # IST (Asia/Kolkata) = UTC + 5 hours 30 minutes
     #
-    # Common IST -> UTC Examples:
-    #   06:00 AM IST  ->  '30 0 * * *'
-    #   09:00 AM IST  ->  '30 3 * * *'
-    #   12:00 PM IST  ->  '30 6 * * *'
-    #   06:00 PM IST  ->  '30 12 * * *'
-    #   07:00 PM IST  ->  '30 13 * * *'  <-- Default (7:00 PM IST daily)
+    # 6:00 PM IST daily -> '30 12 * * *' UTC (runs 6:00 PM -> 10:00 PM IST)
+    # Other IST examples:
+    #   07:00 PM IST  ->  '30 13 * * *'
     #   09:00 PM IST  ->  '30 15 * * *'
-    #   10:30 PM IST  ->  '0 17 * * *'
     # =========================================================================
-    - cron: '30 13 * * *'
+    - cron: '30 12 * * *'
 
   workflow_dispatch:
     inputs:
-      loop_count:
-        description: 'Number of times to loop video (e.g. 2). Leave blank for continuous time-based loop.'
+      channels:
+        description: 'Target channels (e.g. all, youtube, twitch). Leave blank for all configured.'
         required: false
         type: string
         default: ''
       duration_seconds:
-        description: 'Stream duration in seconds or shorthand (e.g. 14400 or 4h). Leave blank for default.'
+        description: 'Stream duration in seconds or HH:MM (e.g. 120, 04:00, 4h). Leave blank for default (4h).'
         required: false
         type: string
         default: ''
+      loop_count:
+        description: 'Repeat count (e.g. 2). Leave blank for auto-loop filling the scheduled duration.'
+        required: false
+        type: string
+        default: ''
+      test_notice:
+        description: 'Send explicit YouTube Test Live Stream notice to Telegram'
+        required: false
+        type: boolean
+        default: false
       dry_run:
         description: 'Dry run (downloads & verifies video + FFmpeg without streaming live)'
         required: false
@@ -43,17 +49,22 @@ jobs:
   live_stream:
     name: Run Scheduled Live Stream
     runs-on: ubuntu-latest
-    timeout-minutes: 350  # 5h 50m safety cap (under GitHub Actions 6h hard limit)
+    timeout-minutes: 330  # 5.5h job cap (supports up to 5h stream + setup buffer safely inside 6h limit)
 
     env:
-      TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-      TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-      TG_API_ID: ${{ secrets.TG_API_ID }}
-      TG_API_HASH: ${{ secrets.TG_API_HASH }}
-      YT_STREAM_KEY: ${{ secrets.YT_STREAM_KEY }}
+      TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN || secrets.TELEGRAM_BOT_TOKEN }}
+      TG_CHAT_ID: ${{ secrets.TG_CHAT_ID || secrets.TELEGRAM_CHAT_ID }}
+      TG_API_ID: ${{ secrets.TG_API_ID || secrets.API_ID }}
+      TG_API_HASH: ${{ secrets.TG_API_HASH || secrets.API_HASH }}
+      YT_STREAM_KEY: ${{ secrets.YT_STREAM_KEY || secrets.STREAM_KEY }}
       TWITCH_STREAM_KEY: ${{ secrets.TWITCH_STREAM_KEY }}
+      YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+      YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+      YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+      INPUT_CHANNELS: ${{ github.event.inputs.channels }}
       INPUT_LOOP_COUNT: ${{ github.event.inputs.loop_count }}
       INPUT_DURATION_SECONDS: ${{ github.event.inputs.duration_seconds }}
+      INPUT_TEST_NOTICE: ${{ github.event.inputs.test_notice || 'false' }}
       DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
 
     steps:
@@ -112,4 +123,4 @@ jobs:
 
       - name: Cleanup temporary media files
         if: always()
-        run: rm -f input_video.mp4 input_video.mp4.part stream_meta.json .autolive_error_sent
+        run: rm -f input_video.mp4 input_video.mp4.part thumbnail.jpg stream_meta.json .autolive_error_sent

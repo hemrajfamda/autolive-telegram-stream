@@ -1,4 +1,4 @@
-"""Shared configuration, Telegram command parsing, and RTMP target utilities."""
+"""Shared configuration, Telegram caption/command parsing, and RTMP target utilities."""
 
 from __future__ import annotations
 
@@ -13,9 +13,9 @@ IST = timezone(timedelta(hours=5, minutes=30))
 DEFAULT_YT_RTMP_URL = "rtmp://a.rtmp.youtube.com/live2"
 DEFAULT_TWITCH_RTMP_URL = "rtmp://live.twitch.tv/app"
 
-DEFAULT_DURATION_SECONDS = 14400  # 4 hours
+DEFAULT_DURATION_SECONDS = 14400  # 4 hours (6:00 PM IST -> 10:00 PM IST)
 MIN_DURATION_SECONDS = 60         # 1 minute
-MAX_DURATION_SECONDS = 19800      # 5.5 hours (safely under GitHub Actions 6h limit)
+MAX_DURATION_SECONDS = 18000      # 5 hours hard safety cap (1h buffer inside GitHub's 6h limit)
 
 VALID_X264_PRESETS = {
     "ultrafast",
@@ -26,7 +26,26 @@ VALID_X264_PRESETS = {
     "medium",
 }
 
-BOT_STATUS_PREFIXES = ("📥", "⏳", "🔴", "✅", "❌", "⏸️", "🧪", "⚠️")
+BOT_STATUS_PREFIXES = ("📥", "⏳", "🔴", "✅", "❌", "⏸️", "🧪", "⚠️", "💓", "📋")
+
+TELEGRAM_COMMANDS_HELP = (
+    "📋 <b>AutoLive Telegram Commands</b>\n"
+    "• <b>Upload Video</b> (or paste Google Drive link) → sets active loop video\n"
+    "• <b>Send Photo/Banner</b> (or reply <code>/thumb</code> to photo) → sets custom thumbnail\n"
+    "• <b>Caption format:</b>\n"
+    "  <code>Title: My Live Stream</code>\n"
+    "  <code>Description: Relaxing stream</code>\n"
+    "  <code>#lofi #chill repeat=2 duration=04:00</code>\n"
+    "• Reply <code>/live</code> or <code>/select</code> to an older video → switches active video\n"
+    "• <code>/video #2</code> or <code>/video &lt;name&gt;</code> or <code>/video latest</code>\n"
+    "• <code>/set duration=04:00</code> (or <code>4h</code>, <code>90m</code>, <code>120s</code>)\n"
+    "• <code>/set repeat=2</code> (or <code>repeat=infinite</code>)\n"
+    "• <code>/set channels=youtube</code> / <code>twitch</code> / <code>all</code>\n"
+    "• <code>/set title=My Title</code> | <code>/set tags=#live,#yt</code>\n"
+    "• <code>/set bitrate=3000k</code> | <code>/set copy=true</code>\n"
+    "• <code>/thumb auto</code> → reset to auto video frame thumbnail\n"
+    "• <code>/pause</code> / <code>/resume</code> → skip or resume 6:00 PM IST runs"
+)
 
 
 @dataclass(frozen=True)
@@ -85,20 +104,23 @@ def parse_duration(
     default: int = DEFAULT_DURATION_SECONDS,
     clamp: bool = True,
 ) -> int:
-    """Parse duration from seconds ('14400') or shorthand ('4h', '3.5h', '90m', '4h30m')."""
+    """Parse duration from seconds ('14400'), 'HH:MM' ('04:00'), or shorthand ('4h', '90m')."""
     if raw is None or str(raw).strip() == "":
         seconds = default
     elif isinstance(raw, (int, float)):
         seconds = int(raw)
     else:
         text = str(raw).strip().lower()
+        hhmm = re.fullmatch(r"(\d+):(\d{1,2})", text)
         if text.isdigit():
             seconds = int(text)
+        elif hhmm:
+            seconds = int(hhmm.group(1)) * 3600 + int(hhmm.group(2)) * 60
         else:
             matches = re.findall(r"(\d+(?:\.\d+)?)\s*([hms])", text)
             if not matches:
                 raise ValueError(
-                    f"Invalid duration '{raw}'. Use seconds (e.g. 14400) or '4h', '90m', '4h30m'."
+                    f"Invalid duration '{raw}'. Use seconds (14400), HH:MM (04:00), or '4h'/'90m'."
                 )
             total = 0.0
             for num_str, unit in matches:
@@ -116,14 +138,27 @@ def parse_duration(
     return seconds
 
 
+def get_telegram_bot_token() -> str:
+    """Return configured Telegram bot token (supports TG_BOT_TOKEN or TELEGRAM_BOT_TOKEN)."""
+    return (os.getenv("TG_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+
+
 def get_telegram_chat_id() -> str:
-    """Return configured Telegram chat ID (prefers TG_CHAT_ID)."""
+    """Return configured Telegram chat ID (supports TG_CHAT_ID or TELEGRAM_CHAT_ID)."""
     return (
         os.getenv("TG_CHAT_ID")
+        or os.getenv("TELEGRAM_CHAT_ID")
         or os.getenv("TG_SOURCE_CHAT_ID")
         or os.getenv("TG_NOTIFY_CHAT_ID")
         or ""
     ).strip()
+
+
+def get_telegram_api_credentials() -> tuple[str, str]:
+    """Return (api_id, api_hash) supporting both TG_API_* and API_* secret names."""
+    api_id = (os.getenv("TG_API_ID") or os.getenv("API_ID") or "").strip()
+    api_hash = (os.getenv("TG_API_HASH") or os.getenv("API_HASH") or "").strip()
+    return api_id, api_hash
 
 
 def mask_token(token: str) -> str:
@@ -195,14 +230,7 @@ def parse_stream_targets(
     yt_rtmp_base: str | None = None,
     twitch_rtmp_base: str | None = None,
 ) -> list[StreamTarget]:
-    """Parse single or multi-channel stream keys into StreamTarget objects.
-
-    Supports:
-    - YouTube with handle for auto live link: "@MyChannel=xxxx-xxxx"
-    - Twitch with username for auto live link: "my_twitch_name=live_xxx"
-    - Plain key: "xxxx-xxxx"
-    - Multi-channel: "@Ch1=key1,@Ch2=key2"
-    """
+    """Parse single or multi-channel stream keys into StreamTarget objects."""
     yt_base = (yt_rtmp_base or os.getenv("YT_RTMP_URL") or DEFAULT_YT_RTMP_URL).strip().rstrip("/")
     twitch_base = (
         (twitch_rtmp_base or os.getenv("TWITCH_RTMP_URL") or DEFAULT_TWITCH_RTMP_URL)
@@ -298,16 +326,16 @@ def parse_stream_targets(
         )
 
     if channel_filter and channel_filter.strip().lower() not in {"", "all", "*"}:
-        wanted = {token.strip().lower() for token in channel_filter.split(",") if token.strip()}
+        wanted = {token.strip().lstrip("@").lower() for token in channel_filter.split(",") if token.strip()}
         filtered = [
             t
             for t in targets
-            if t.platform.lower() in wanted or t.label.lower() in wanted
+            if t.platform.lower() in wanted or t.label.lstrip("@").lower() in wanted
         ]
         if not filtered:
             available = ", ".join(f"{t.label} ({t.platform})" for t in targets) or "none"
             raise ValueError(
-                f"Telegram channel filter '{channel_filter}' matched no configured targets. "
+                f"Channel filter '{channel_filter}' matched no configured targets. "
                 f"Available targets: {available}"
             )
         return filtered
@@ -342,13 +370,94 @@ def extract_video_url_from_text(text: str) -> str | None:
     return None
 
 
+def parse_caption_metadata(caption: str) -> dict[str, Any]:
+    """Extract Title, Description, Hashtags, repeat=N, and duration=HH:MM from video caption."""
+    if not caption or not caption.strip():
+        return {
+            "title": None,
+            "description": None,
+            "hashtags": [],
+            "repeat": None,
+            "duration_seconds": None,
+        }
+
+    hashtags = re.findall(r"#[A-Za-z0-9_]+", caption)
+    repeat_val: int | None = None
+    duration_val: int | None = None
+
+    # Extract inline key=value overrides (repeat=N / loops=N / duration=HH:MM)
+    kv_pattern = re.compile(r"\b(repeat|loops|loop|duration)\s*=\s*([^\s,;]+)", re.IGNORECASE)
+    for match in kv_pattern.finditer(caption):
+        key = match.group(1).lower()
+        val = match.group(2).strip()
+        if key in {"repeat", "loops", "loop"}:
+            if val.lower() in {"0", "inf", "infinite", "unlimited", "none"}:
+                repeat_val = None
+            elif val.isdigit() and int(val) >= 1:
+                repeat_val = int(val)
+        elif key == "duration":
+            try:
+                duration_val = parse_duration(val)
+            except ValueError:
+                pass
+
+    # Strip key=value tokens and URLs when building readable title/description
+    cleaned_caption = kv_pattern.sub("", caption)
+    cleaned_caption = re.sub(r"https?://[^\s]+", "", cleaned_caption)
+
+    title: str | None = None
+    desc_lines: list[str] = []
+
+    for raw_line in cleaned_caption.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        low = line.lower()
+        if low.startswith("title:"):
+            title = line.split(":", 1)[1].strip() or title
+        elif low.startswith(("description:", "desc:")):
+            d = line.split(":", 1)[1].strip()
+            if d:
+                desc_lines.append(d)
+        elif low.startswith(("tags:", "hashtags:")):
+            # Already captured via #hashtags
+            extra = line.split(":", 1)[1].strip()
+            for tok in re.split(r"[\s,]+", extra):
+                if tok and not tok.startswith("#"):
+                    hashtags.append(f"#{tok}")
+        elif title is None and not line.startswith("#"):
+            title = line
+        elif all(tok.startswith("#") for tok in line.split()):
+            continue
+        else:
+            desc_lines.append(line)
+
+    # Deduplicate hashtags preserving order
+    seen_tags: set[str] = set()
+    unique_tags: list[str] = []
+    for tag in hashtags:
+        if tag.lower() not in seen_tags:
+            seen_tags.add(tag.lower())
+            unique_tags.append(tag)
+
+    description = "\n".join(desc_lines).strip() or None
+    return {
+        "title": title,
+        "description": description,
+        "hashtags": unique_tags,
+        "repeat": repeat_val,
+        "duration_seconds": duration_val,
+    }
+
+
 def parse_telegram_commands(
     messages_oldest_first: list[dict[str, Any]],
     initial_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Resolve active video selection and stream settings from Telegram chat history/state."""
+    """Resolve active video selection, custom banner image, caption metadata, and stream settings."""
     state = initial_state or {}
     videos: list[dict[str, Any]] = list(state.get("videos") or [])
+    images_by_msg_id: dict[int, dict[str, Any]] = {}
     videos_by_msg_id: dict[int, dict[str, Any]] = {
         int(v["message_id"]): v for v in videos if v.get("message_id") is not None
     }
@@ -358,6 +467,8 @@ def parse_telegram_commands(
 
     selected_msg_id: int | None = state.get("selected_msg_id")
     selection_reason: str = state.get("selection_reason") or "Latest video in group"
+    selected_thumbnail: dict[str, Any] | None = state.get("selected_thumbnail")
+    help_requested = False
 
     default_settings: dict[str, Any] = {
         "paused": False,
@@ -369,6 +480,9 @@ def parse_telegram_commands(
         "preset": None,
         "yt_link": None,
         "twitch_link": None,
+        "title": None,
+        "description": None,
+        "hashtags": [],
     }
     settings = {**default_settings, **(state.get("settings") or {})}
 
@@ -380,7 +494,19 @@ def parse_telegram_commands(
         if is_bot or text.startswith(BOT_STATUS_PREFIXES):
             continue
 
+        if msg.get("is_image") and msg.get("file_id"):
+            img_entry = {
+                "message_id": msg_id,
+                "file_id": msg["file_id"],
+                "filename": msg.get("filename") or f"banner_{msg_id}.jpg",
+                "size": int(msg.get("size") or 0),
+            }
+            images_by_msg_id[msg_id] = img_entry
+            selected_thumbnail = img_entry
+            continue
+
         if msg.get("is_video"):
+            cap_meta = parse_caption_metadata(text)
             entry = {
                 "message_id": msg_id,
                 "source_type": msg.get("source_type", "telegram_file"),
@@ -388,6 +514,7 @@ def parse_telegram_commands(
                 "url": msg.get("url"),
                 "filename": msg.get("filename") or f"video_{msg_id}.mp4",
                 "size": int(msg.get("size") or 0),
+                "caption_meta": cap_meta,
             }
             dedup_key = (entry["message_id"], entry["file_id"], entry["url"])
             if dedup_key not in known_keys:
@@ -396,11 +523,12 @@ def parse_telegram_commands(
             videos_by_msg_id[msg_id] = entry
             selected_msg_id = msg_id
             selection_reason = "Latest uploaded video in group"
+            _apply_caption_to_settings(cap_meta, settings)
             continue
 
-        # Also allow pasting a direct MP4 / Google Drive URL as a video source
         pasted_url = extract_video_url_from_text(text)
         if pasted_url:
+            cap_meta = parse_caption_metadata(text)
             entry = {
                 "message_id": msg_id,
                 "source_type": "url",
@@ -408,6 +536,7 @@ def parse_telegram_commands(
                 "url": pasted_url,
                 "filename": f"link_video_{msg_id}.mp4",
                 "size": 0,
+                "caption_meta": cap_meta,
             }
             dedup_key = (entry["message_id"], entry["file_id"], entry["url"])
             if dedup_key not in known_keys:
@@ -416,6 +545,7 @@ def parse_telegram_commands(
             videos_by_msg_id[msg_id] = entry
             selected_msg_id = msg_id
             selection_reason = "Latest video link in group"
+            _apply_caption_to_settings(cap_meta, settings)
             continue
 
         if not text.startswith("/"):
@@ -426,21 +556,43 @@ def parse_telegram_commands(
         arg = parts[1].strip() if len(parts) > 1 else ""
         reply_id = msg.get("reply_to_msg_id")
 
-        if cmd in {"/live", "/use", "/select"}:
+        if cmd == "/help":
+            help_requested = True
+
+        elif cmd in {"/live", "/use", "/select"}:
             if reply_id and int(reply_id) in videos_by_msg_id:
                 selected_msg_id = int(reply_id)
                 selection_reason = f"Selected via reply ({cmd})"
+                _apply_caption_to_settings(videos_by_msg_id[selected_msg_id].get("caption_meta"), settings)
             elif arg:
                 matched = _match_video_arg(videos, arg)
                 if matched:
                     selected_msg_id = int(matched["message_id"])
                     selection_reason = f"Selected via '{cmd} {arg}'"
+                    _apply_caption_to_settings(matched.get("caption_meta"), settings)
 
         elif cmd == "/video" and arg:
             matched = _match_video_arg(videos, arg)
             if matched:
                 selected_msg_id = int(matched["message_id"])
                 selection_reason = f"Selected via '/video {arg}'"
+                _apply_caption_to_settings(matched.get("caption_meta"), settings)
+
+        elif cmd in {"/thumb", "/banner"}:
+            if arg.lower() in {"auto", "clear", "reset", "none"}:
+                selected_thumbnail = None
+            elif reply_id and int(reply_id) in images_by_msg_id:
+                selected_thumbnail = images_by_msg_id[int(reply_id)]
+
+        elif cmd == "/title" and arg:
+            settings["title"] = arg
+
+        elif cmd in {"/desc", "/description"} and arg:
+            settings["description"] = arg
+
+        elif cmd in {"/tags", "/hashtags"} and arg:
+            tags = [t if t.startswith("#") else f"#{t}" for t in re.split(r"[\s,]+", arg) if t]
+            settings["hashtags"] = tags
 
         elif cmd == "/pause":
             settings["paused"] = True
@@ -450,8 +602,9 @@ def parse_telegram_commands(
 
         elif cmd == "/set" and arg:
             _apply_set_pairs(arg, settings)
+            if arg.strip().lower().startswith("thumb=auto"):
+                selected_thumbnail = None
 
-    # Keep last 30 videos in cached history so state stays small and tidy
     if len(videos) > 30:
         videos = videos[-30:]
         videos_by_msg_id = {
@@ -467,10 +620,27 @@ def parse_telegram_commands(
         "videos": videos,
         "selected_msg_id": selected_video["message_id"] if selected_video else None,
         "selected_video": selected_video,
+        "selected_thumbnail": selected_thumbnail,
         "selection_reason": selection_reason,
         "total_videos_found": len(videos),
+        "help_requested": help_requested,
         "settings": settings,
     }
+
+
+def _apply_caption_to_settings(cap_meta: dict[str, Any] | None, settings: dict[str, Any]) -> None:
+    if not cap_meta:
+        return
+    if cap_meta.get("title"):
+        settings["title"] = cap_meta["title"]
+    if cap_meta.get("description"):
+        settings["description"] = cap_meta["description"]
+    if cap_meta.get("hashtags"):
+        settings["hashtags"] = cap_meta["hashtags"]
+    if cap_meta.get("repeat") is not None:
+        settings["loops"] = cap_meta["repeat"]
+    if cap_meta.get("duration_seconds") is not None:
+        settings["duration_seconds"] = cap_meta["duration_seconds"]
 
 
 def _match_video_arg(videos: list[dict[str, Any]], arg: str) -> dict[str, Any] | None:
@@ -498,6 +668,12 @@ def _match_video_arg(videos: list[dict[str, Any]], arg: str) -> dict[str, Any] |
 
 
 def _apply_set_pairs(arg: str, settings: dict[str, Any]) -> None:
+    # Support title="My Title" or title=My_Title as well as key=value tokens
+    title_match = re.search(r'\btitle\s*=\s*"([^"]+)"', arg, re.IGNORECASE)
+    if title_match:
+        settings["title"] = title_match.group(1).strip()
+        arg = arg[:title_match.start()] + arg[title_match.end():]
+
     for token in re.split(r"[\s,]+", arg.strip()):
         if "=" not in token:
             continue
@@ -510,7 +686,7 @@ def _apply_set_pairs(arg: str, settings: dict[str, Any]) -> None:
                 settings["duration_seconds"] = parse_duration(v)
             except ValueError:
                 pass
-        elif k in {"loops", "loop", "loop_count"}:
+        elif k in {"loops", "loop", "loop_count", "repeat"}:
             lowered = v.lower()
             if lowered in {"0", "inf", "infinite", "unlimited", "none"}:
                 settings["loops"] = None
@@ -532,3 +708,7 @@ def _apply_set_pairs(arg: str, settings: dict[str, Any]) -> None:
             settings["yt_link"] = v
         elif k in {"twitch_link"}:
             settings["twitch_link"] = v
+        elif k == "title":
+            settings["title"] = v.replace("_", " ")
+        elif k in {"tags", "hashtags"}:
+            settings["hashtags"] = [t if t.startswith("#") else f"#{t}" for t in v.split("|") if t]
