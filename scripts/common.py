@@ -478,6 +478,7 @@ def parse_telegram_commands(
         "copy_codec": None,
         "video_bitrate": None,
         "preset": None,
+        "aspect": None,
         "yt_link": None,
         "twitch_link": None,
         "title": None,
@@ -704,6 +705,9 @@ def _apply_set_pairs(arg: str, settings: dict[str, Any]) -> None:
                 settings["preset"] = v.lower()
         elif k in {"pause", "paused"}:
             settings["paused"] = parse_bool(v)
+        elif k in {"aspect", "ratio"}:
+            if v.lower() in {"16:9", "landscape", "original", "auto"}:
+                settings["aspect"] = v.lower()
         elif k in {"yt_link", "youtube_link"}:
             settings["yt_link"] = v
         elif k in {"twitch_link"}:

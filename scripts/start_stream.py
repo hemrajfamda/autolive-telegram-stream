@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import math
 import os
@@ -121,6 +122,7 @@ def build_ffmpeg_command(
     loops: int | None = None,
     dry_run: bool = False,
     pipe_stdout: bool = False,
+    pad_to_16_9: bool = False,
 ) -> list[str]:
     """Construct the FFmpeg encoder command.
 
@@ -156,7 +158,21 @@ def build_ffmpeg_command(
     effective_duration = 3 if dry_run else int(duration_seconds)
     cmd.extend(["-t", str(effective_duration)])
 
-    cmd.extend(["-map", "0:v:0"])
+    if pad_to_16_9 and not copy_codec:
+        cmd.extend(
+            [
+                "-filter_complex",
+                "[0:v]split=2[bg][fg];"
+                "[bg]scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,boxblur=20:5[b];"
+                "[fg]scale=-2:720[f];"
+                "[b][f]overlay=(W-w)/2:(H-h)/2[vout]",
+                "-map",
+                "[vout]",
+            ]
+        )
+    else:
+        cmd.extend(["-map", "0:v:0"])
+
     if need_silent_audio:
         cmd.extend(["-map", "1:a:0", "-shortest"])
     elif has_audio:
@@ -224,6 +240,10 @@ def build_flv_sender_command(target: StreamTarget) -> list[str]:
         "-hide_banner",
         "-loglevel",
         "warning",
+        "-probesize",
+        "500000",
+        "-analyzeduration",
+        "1000000",
         "-f",
         "flv",
         "-i",
@@ -324,6 +344,12 @@ def resolve_runtime_config(
         twitch_watch_override=tg_settings.get("twitch_link"),
     )
 
+    aspect = (
+        (os.getenv("STREAM_ASPECT") or "").strip().lower()
+        or str(tg_settings.get("aspect") or "").strip().lower()
+        or "original"
+    )
+
     return {
         "duration_seconds": duration_seconds,
         "loops": loops,
@@ -332,6 +358,7 @@ def resolve_runtime_config(
         "copy_codec": copy_codec,
         "video_bitrate": video_bitrate,
         "preset": preset,
+        "aspect": aspect,
         "channel_filter": channel_filter,
         "title": tg_settings.get("title"),
         "description": tg_settings.get("description"),
@@ -425,6 +452,8 @@ def run_stream(
     has_audio = bool(probe_info["has_audio"])
     video_duration = float(probe_info.get("duration_seconds") or 0.0)
     resolution = str(probe_info.get("resolution") or "")
+    is_vertical = int(probe_info.get("height") or 0) > int(probe_info.get("width") or 0)
+    pad_to_16_9 = is_vertical and cfg["aspect"] in {"16:9", "landscape"} and not copy_codec
 
     if not has_audio:
         print("[stream] Input video has no audio track; injecting silent stereo AAC track.")
@@ -504,6 +533,7 @@ def run_stream(
             has_audio=has_audio,
             loops=loops,
             dry_run=True,
+            pad_to_16_9=pad_to_16_9,
         )
         print("[stream] Running 3-second FFmpeg dry-run verification...")
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -582,8 +612,9 @@ def run_stream(
             def _read_sender_err(worker: dict[str, Any] = w) -> None:
                 lbl = worker["target"].label
                 assert worker["proc"].stderr is not None
-                for raw in iter(worker["proc"].stderr.readline, b""):
-                    line = sanitize_text(raw.decode("utf-8", errors="replace").rstrip(), targets)
+                reader = io.TextIOWrapper(worker["proc"].stderr, encoding="utf-8", errors="replace", newline=None)
+                for raw in reader:
+                    line = sanitize_text(raw.rstrip(), targets)
                     if line:
                         worker["errors"].append(line)
                         print(f"[ffmpeg:{lbl}] {line}", flush=True)
@@ -613,8 +644,9 @@ def run_stream(
         def _read_encoder_err() -> None:
             nonlocal next_heartbeat
             assert encoder_proc.stderr is not None
-            for raw in iter(encoder_proc.stderr.readline, b""):
-                line = sanitize_text(raw.decode("utf-8", errors="replace").rstrip(), targets)
+            reader = io.TextIOWrapper(encoder_proc.stderr, encoding="utf-8", errors="replace", newline=None)
+            for raw in reader:
+                line = sanitize_text(raw.rstrip(), targets)
                 if line:
                     recent_lines.append(line)
                     print(f"[ffmpeg] {line}", flush=True)
@@ -706,6 +738,7 @@ def run_stream(
             loops=loops,
             dry_run=False,
             pipe_stdout=use_fanout,
+            pad_to_16_9=pad_to_16_9,
         )
 
         sanitized_cmd = sanitize_text(" ".join(cmd), targets)
