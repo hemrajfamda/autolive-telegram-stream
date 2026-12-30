@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 import os
+import queue
 import re
 import signal
 import subprocess
@@ -119,8 +120,9 @@ def build_ffmpeg_command(
     has_audio: bool = True,
     loops: int | None = None,
     dry_run: bool = False,
+    pipe_stdout: bool = False,
 ) -> list[str]:
-    """Construct the FFmpeg command for single or multi-channel RTMP streaming.
+    """Construct the FFmpeg encoder command.
 
     Preserves source aspect ratio (16:9 horizontal or 9:16 vertical) without distortion.
     """
@@ -197,6 +199,10 @@ def build_ffmpeg_command(
         cmd.extend(["-f", "null", "-"])
         return cmd
 
+    if pipe_stdout:
+        cmd.extend(["-f", "flv", "pipe:1"])
+        return cmd
+
     if not targets:
         raise ValueError("No RTMP stream targets configured.")
 
@@ -209,6 +215,27 @@ def build_ffmpeg_command(
         cmd.extend(["-f", "tee", tee_slaves])
 
     return cmd
+
+
+def build_flv_sender_command(target: StreamTarget) -> list[str]:
+    """Build native FLV pass-through sender command for an individual RTMP target."""
+    return [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "warning",
+        "-f",
+        "flv",
+        "-i",
+        "pipe:0",
+        "-map",
+        "0",
+        "-c",
+        "copy",
+        "-f",
+        "flv",
+        target.url,
+    ]
 
 
 def load_meta(meta_path: Path) -> dict[str, Any]:
@@ -451,14 +478,15 @@ def run_stream(
     )
 
     stop_requested = False
-    active_proc: subprocess.Popen[str] | None = None
+    active_procs: list[subprocess.Popen[Any]] = []
 
     def handle_signal(signum: int, _frame: Any) -> None:
         nonlocal stop_requested
         stop_requested = True
         print(f"\n[stream] Received signal {signum}. Stopping FFmpeg gracefully...")
-        if active_proc and active_proc.poll() is None:
-            active_proc.terminate()
+        for p in list(active_procs):
+            if p and p.poll() is None:
+                p.terminate()
 
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
@@ -518,12 +546,155 @@ def run_stream(
     next_heartbeat = stream_started_at + HEARTBEAT_INTERVAL_SECONDS
     consecutive_failures = 0
 
+    def _run_fanout_attempt(encoder_cmd: list[str], recent_lines: deque[str]) -> int:
+        """Encode once to native FLV stdout and fan out to independent per-target FLV senders."""
+        encoder_proc = subprocess.Popen(
+            encoder_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        active_procs.append(encoder_proc)
+
+        workers: list[dict[str, Any]] = []
+        for target in targets:
+            scmd = build_flv_sender_command(target)
+            print(f"[stream] Starting native FLV sender -> {target.label}: {sanitize_text(' '.join(scmd), targets)}")
+            sproc = subprocess.Popen(
+                scmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+            )
+            active_procs.append(sproc)
+            s_errors: deque[str] = deque(maxlen=15)
+            w: dict[str, Any] = {
+                "target": target,
+                "proc": sproc,
+                "queue": queue.Queue(maxsize=256),
+                "alive": True,
+                "errors": s_errors,
+                "notified_drop": False,
+            }
+            workers.append(w)
+
+            def _read_sender_err(worker: dict[str, Any] = w) -> None:
+                lbl = worker["target"].label
+                assert worker["proc"].stderr is not None
+                for raw in iter(worker["proc"].stderr.readline, b""):
+                    line = sanitize_text(raw.decode("utf-8", errors="replace").rstrip(), targets)
+                    if line:
+                        worker["errors"].append(line)
+                        print(f"[ffmpeg:{lbl}] {line}", flush=True)
+
+            def _write_sender_in(worker: dict[str, Any] = w) -> None:
+                q: queue.Queue[bytes | None] = worker["queue"]
+                sp: subprocess.Popen[Any] = worker["proc"]
+                assert sp.stdin is not None
+                try:
+                    while True:
+                        chunk = q.get()
+                        if chunk is None:
+                            break
+                        sp.stdin.write(chunk)
+                        sp.stdin.flush()
+                except (BrokenPipeError, OSError):
+                    worker["alive"] = False
+                finally:
+                    try:
+                        sp.stdin.close()
+                    except OSError:
+                        pass
+
+            threading.Thread(target=_read_sender_err, daemon=True).start()
+            threading.Thread(target=_write_sender_in, daemon=True).start()
+
+        def _read_encoder_err() -> None:
+            nonlocal next_heartbeat
+            assert encoder_proc.stderr is not None
+            for raw in iter(encoder_proc.stderr.readline, b""):
+                line = sanitize_text(raw.decode("utf-8", errors="replace").rstrip(), targets)
+                if line:
+                    recent_lines.append(line)
+                    print(f"[ffmpeg] {line}", flush=True)
+                now_m = time.monotonic()
+                if now_m >= next_heartbeat and (deadline - now_m) > 300:
+                    next_heartbeat = now_m + HEARTBEAT_INTERVAL_SECONDS
+                    notify_heartbeat(
+                        video_name=video_name,
+                        elapsed_seconds=int(now_m - stream_started_at),
+                        remaining_seconds=int(deadline - now_m),
+                    )
+
+        enc_err_thread = threading.Thread(target=_read_encoder_err, daemon=True)
+        enc_err_thread.start()
+
+        assert encoder_proc.stdout is not None
+        while not stop_requested:
+            chunk = encoder_proc.stdout.read(65536)
+            if not chunk:
+                break
+
+            alive_count = 0
+            for w in workers:
+                if not w["alive"]:
+                    continue
+                if w["proc"].poll() is not None:
+                    w["alive"] = False
+                    if not w["notified_drop"] and not stop_requested:
+                        w["notified_drop"] = True
+                        err_msg = " | ".join(list(w["errors"])[-3:]) or f"exit code {w['proc'].returncode}"
+                        print(f"[stream] WARNING: '{w['target'].label}' stopped early: {err_msg}")
+                        notify_warning(f"Target '{w['target'].label}' disconnected: {err_msg}")
+                    continue
+                try:
+                    w["queue"].put(chunk, timeout=5)
+                    alive_count += 1
+                except queue.Full:
+                    w["alive"] = False
+                    err_msg = " | ".join(list(w["errors"])[-3:]) or "RTMP buffer stalled"
+                    print(f"[stream] WARNING: '{w['target'].label}' stalled; closing stalled sender.")
+                    if not w["notified_drop"] and not stop_requested:
+                        w["notified_drop"] = True
+                        notify_warning(f"Target '{w['target'].label}' stalled and dropped: {err_msg}")
+                    w["proc"].terminate()
+
+            if alive_count == 0:
+                print("[stream] All RTMP senders stopped; terminating encoder to reconnect...")
+                encoder_proc.terminate()
+                break
+
+        for w in workers:
+            try:
+                w["queue"].put_nowait(None)
+            except queue.Full:
+                pass
+
+        enc_rc = encoder_proc.wait()
+        enc_err_thread.join(timeout=5)
+
+        sender_rcs: list[int] = []
+        for w in workers:
+            rc = w["proc"].wait()
+            sender_rcs.append(rc)
+            if rc != 0:
+                err_tail = " | ".join(list(w["errors"])[-3:])
+                if err_tail:
+                    recent_lines.append(f"{w['target'].label}: {err_tail}")
+
+        active_procs.clear()
+        if all(rc != 0 for rc in sender_rcs):
+            return sender_rcs[0] or 1
+        return enc_rc
+
     while not stop_requested:
         remaining = int(deadline - time.monotonic())
         if remaining <= 10:
             print("[stream] Target stream duration reached. Stopping cleanly.")
             break
 
+        use_fanout = len(targets) >= 2
         cmd = build_ffmpeg_command(
             input_path=input_path,
             targets=targets,
@@ -534,6 +705,7 @@ def run_stream(
             has_audio=has_audio,
             loops=loops,
             dry_run=False,
+            pipe_stdout=use_fanout,
         )
 
         sanitized_cmd = sanitize_text(" ".join(cmd), targets)
@@ -542,31 +714,36 @@ def run_stream(
         attempt_started = time.monotonic()
         recent_lines: deque[str] = deque(maxlen=25)
 
-        active_proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-        )
+        if use_fanout:
+            return_code = _run_fanout_attempt(cmd, recent_lines)
+        else:
+            single_proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+            active_procs.append(single_proc)
 
-        assert active_proc.stderr is not None
-        for raw_line in active_proc.stderr:
-            clean_line = sanitize_text(raw_line.rstrip(), targets)
-            if clean_line:
-                recent_lines.append(clean_line)
-                print(f"[ffmpeg] {clean_line}", flush=True)
-            now_m = time.monotonic()
-            if now_m >= next_heartbeat and (deadline - now_m) > 300:
-                next_heartbeat = now_m + HEARTBEAT_INTERVAL_SECONDS
-                notify_heartbeat(
-                    video_name=video_name,
-                    elapsed_seconds=int(now_m - stream_started_at),
-                    remaining_seconds=int(deadline - now_m),
-                )
+            assert single_proc.stderr is not None
+            for raw_line in single_proc.stderr:
+                clean_line = sanitize_text(raw_line.rstrip(), targets)
+                if clean_line:
+                    recent_lines.append(clean_line)
+                    print(f"[ffmpeg] {clean_line}", flush=True)
+                now_m = time.monotonic()
+                if now_m >= next_heartbeat and (deadline - now_m) > 300:
+                    next_heartbeat = now_m + HEARTBEAT_INTERVAL_SECONDS
+                    notify_heartbeat(
+                        video_name=video_name,
+                        elapsed_seconds=int(now_m - stream_started_at),
+                        remaining_seconds=int(deadline - now_m),
+                    )
 
-        return_code = active_proc.wait()
-        active_proc = None
+            return_code = single_proc.wait()
+            active_procs.clear()
+
         attempt_elapsed = time.monotonic() - attempt_started
         remaining_after = deadline - time.monotonic()
 

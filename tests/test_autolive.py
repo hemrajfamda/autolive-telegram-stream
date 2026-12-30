@@ -18,7 +18,11 @@ from scripts.common import (
     sanitize_text,
 )
 from scripts.notify import format_target_links_html
-from scripts.start_stream import build_ffmpeg_command, resolve_runtime_config
+from scripts.start_stream import (
+    build_ffmpeg_command,
+    build_flv_sender_command,
+    resolve_runtime_config,
+)
 
 
 class TestAutoLive(unittest.TestCase):
@@ -114,6 +118,12 @@ class TestAutoLive(unittest.TestCase):
         cmd_two_loops = build_ffmpeg_command(Path("input_video.mp4"), targets_single, 18000, loops=2)
         loop_flag_idx = cmd_two_loops.index("-stream_loop")
         self.assertEqual(cmd_two_loops[loop_flag_idx + 1], "1")
+
+        cmd_pipe = build_ffmpeg_command(Path("input_video.mp4"), targets_single, 18000, pipe_stdout=True)
+        self.assertEqual(cmd_pipe[-2:], ["flv", "pipe:1"])
+        sender_cmd = build_flv_sender_command(targets_single[0])
+        self.assertIn("pipe:0", sender_cmd)
+        self.assertEqual(sender_cmd[-2:], ["flv", targets_single[0].url])
 
         meta = {"settings": {"duration_seconds": 10800, "loops": 2, "copy_codec": True}}
         with patch.dict(
