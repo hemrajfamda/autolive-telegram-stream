@@ -55,11 +55,13 @@ def _extract_bot_mp4_info(msg: dict[str, Any]) -> tuple[bool, str | None, str, i
             fname = f"{fname}.mp4"
         return True, video["file_id"], fname, int(video.get("file_size") or 0)
 
+    video_exts = (".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi", ".flv")
+
     doc = msg.get("document")
     if isinstance(doc, dict) and doc.get("file_id"):
         fname = doc.get("file_name") or ""
         mime = (doc.get("mime_type") or "").lower()
-        if fname.lower().endswith(".mp4") or mime == "video/mp4":
+        if fname.lower().endswith(video_exts) or mime.startswith("video/"):
             if not fname:
                 fname = f"video_{msg_id}.mp4"
             return True, doc["file_id"], fname, int(doc.get("file_size") or 0)
@@ -68,7 +70,7 @@ def _extract_bot_mp4_info(msg: dict[str, Any]) -> tuple[bool, str | None, str, i
     if isinstance(anim, dict) and anim.get("file_id"):
         mime = (anim.get("mime_type") or "").lower()
         fname = anim.get("file_name") or f"animation_{msg_id}.mp4"
-        if mime == "video/mp4" or fname.lower().endswith(".mp4"):
+        if mime.startswith("video/") or fname.lower().endswith(video_exts):
             return True, anim["file_id"], fname, int(anim.get("file_size") or 0)
 
     return False, None, "", 0
@@ -167,13 +169,20 @@ def _fetch_updates_and_pinned(token: str, chat_id: str, offset: int | None) -> t
             other_chats_count += 1
             continue
         messages.append(_normalize_bot_message(msg))
+        pinned_in_upd = msg.get("pinned_message")
+        if isinstance(pinned_in_upd, dict) and pinned_in_upd.get("message_id"):
+            pinned_upd_norm = _normalize_bot_message(pinned_in_upd)
+            if all(m["id"] != pinned_upd_norm["id"] for m in messages):
+                messages.append(pinned_upd_norm)
 
     # Also inspect pinned message via getChat so a pinned video or link survives >7-day cache gaps
     pinned_found = False
+    pinned_id: int | None = None
     try:
         chat_info = _bot_api(token, "getChat", {"chat_id": chat_id})
         pinned = chat_info.get("pinned_message")
         if isinstance(pinned, dict) and pinned.get("message_id"):
+            pinned_id = int(pinned["message_id"])
             pinned_norm = _normalize_bot_message(pinned)
             if all(m["id"] != pinned_norm["id"] for m in messages):
                 messages.insert(0, pinned_norm)
@@ -183,7 +192,7 @@ def _fetch_updates_and_pinned(token: str, chat_id: str, offset: int | None) -> t
 
     print(
         f"[fetch] Telegram scan: {len(updates)} total updates, {len(messages)} in target chat "
-        f"({other_chats_count} in other chats), pinned_added={pinned_found}."
+        f"({other_chats_count} in other chats), pinned_id={pinned_id}, pinned_added={pinned_found}."
     )
     messages.sort(key=lambda m: m["id"])
     return messages, max_update_id
