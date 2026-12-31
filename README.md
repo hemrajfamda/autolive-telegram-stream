@@ -50,3 +50,19 @@ repeat=2 duration=04:00
 ## Schedule (IST → UTC)
 - Default in [auto_live.yml](file:///home/antigravity/hemrajfamda/autolive-telegram-stream/.github/workflows/auto_live.yml): **`30 12 * * *` UTC = 6:00 PM IST daily** (auto-stops after 4 hours at **10:00 PM IST**, max safety cap 5 hours).
 - Manual testing via **Actions → AutoLive Telegram Stream → Run workflow** supports `channels`, `duration_seconds`, `loop_count`, `test_notice`, and `dry_run`.
+
+---
+
+## Bhakti Channel (Second Independent 6:00 PM IST · 5-Hour Stream)
+The workflow [bhakti_live.yml](file:///home/antigravity/hemrajfamda/autolive-telegram-stream/.github/workflows/bhakti_live.yml) runs completely independently at **6:00 PM IST** for **5 hours** (`18000s`) using its own Telegram group, bot, and cache (`state_bhakti.json`).
+
+Add these GitHub Secrets under **Settings → Secrets and variables → Actions**:
+
+| Secret Name | Purpose | Required? |
+|---|---|---|
+| `BHAKTI_TG_BOT_TOKEN` | Telegram Bot Token for Bhakti group | **Yes** |
+| `BHAKTI_TG_CHAT_ID` | Bhakti Telegram Group Chat ID (`-100...`) | **Yes** |
+| `BHAKTI_YT_STREAM_KEY` | Bhakti YouTube Stream Key (`@Handle=key` or `key`) | At least YT or Twitch |
+| `BHAKTI_TWITCH_STREAM_KEY` | Bhakti Twitch Stream Key *(leave blank if YouTube-only)* | Optional |
+| `BHAKTI_API_ID` & `BHAKTI_API_HASH` | From `my.telegram.org` on second phone (falls back to `API_ID`/`API_HASH` if omitted) | Optional (>20 MB files) |
+

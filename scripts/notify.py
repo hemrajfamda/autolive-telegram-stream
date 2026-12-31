@@ -30,6 +30,13 @@ from scripts.common import (  # noqa: E402
 load_dotenv()
 
 
+def _with_channel_tag(text: str) -> str:
+    tag = (os.getenv("CHANNEL_TAG") or "").strip()
+    if not tag:
+        return text
+    return f"<b>[{html.escape(tag)}]</b>\n{text}"
+
+
 def send_telegram_message(
     text: str,
     bot_token: str | None = None,
@@ -47,7 +54,7 @@ def send_telegram_message(
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = {
         "chat_id": target_chat,
-        "text": text,
+        "text": _with_channel_tag(text),
         "parse_mode": parse_mode,
         "disable_web_page_preview": True,
     }
@@ -87,7 +94,7 @@ def send_telegram_photo(
                 url,
                 data={
                     "chat_id": target_chat,
-                    "caption": caption[:1024],
+                    "caption": _with_channel_tag(caption)[:1024],
                     "parse_mode": parse_mode,
                 },
                 files={"photo": (photo_path.name, fh, "image/jpeg")},

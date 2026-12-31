@@ -18,5 +18,6 @@ input_video.mp4
 thumbnail.jpg
 stream_meta.json
 state.json
+state_*.json
 .autolive_error_sent
 *.log

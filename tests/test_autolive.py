@@ -17,7 +17,7 @@ from scripts.common import (
     parse_telegram_commands,
     sanitize_text,
 )
-from scripts.notify import format_target_links_html
+from scripts.notify import _with_channel_tag, format_target_links_html
 from scripts.start_stream import (
     build_ffmpeg_command,
     build_flv_sender_command,
@@ -148,6 +148,12 @@ class TestAutoLive(unittest.TestCase):
             cfg = resolve_runtime_config(meta)
             self.assertEqual(cfg["duration_seconds"], 120)
             self.assertEqual([t.platform for t in cfg["targets"]], ["youtube"])
+
+    def test_channel_tag_prefix(self) -> None:
+        with patch.dict(os.environ, {"CHANNEL_TAG": "Bhakti Channel"}, clear=True):
+            self.assertTrue(_with_channel_tag("Live started").startswith("<b>[Bhakti Channel]</b>\n"))
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(_with_channel_tag("Live started"), "Live started")
 
 
 if __name__ == "__main__":
