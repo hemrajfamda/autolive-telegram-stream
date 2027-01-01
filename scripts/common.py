@@ -13,7 +13,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 DEFAULT_YT_RTMP_URL = "rtmp://a.rtmp.youtube.com/live2"
 DEFAULT_TWITCH_RTMP_URL = "rtmp://live.twitch.tv/app"
 
-DEFAULT_DURATION_SECONDS = 14400  # 4 hours (6:00 PM IST -> 10:00 PM IST)
+DEFAULT_DURATION_SECONDS = 18000  # 5 hours default per stream cycle (24/7 auto-relay)
 MIN_DURATION_SECONDS = 60         # 1 minute
 MAX_DURATION_SECONDS = 18000      # 5 hours hard safety cap (1h buffer inside GitHub's 6h limit)
 
@@ -26,25 +26,27 @@ VALID_X264_PRESETS = {
     "medium",
 }
 
-BOT_STATUS_PREFIXES = ("📥", "⏳", "🔴", "✅", "❌", "⏸️", "🧪", "⚠️", "💓", "📋")
+BOT_STATUS_PREFIXES = ("📥", "⏳", "🔴", "✅", "❌", "⏸️", "🧪", "⚠️", "💓", "📋", "🔁", "🚀", "⏰")
 
 TELEGRAM_COMMANDS_HELP = (
     "📋 <b>AutoLive Telegram Commands</b>\n"
-    "• <b>Upload Video</b> (or paste Google Drive link) → sets active loop video\n"
+    "• <b>Upload Video</b> (or paste Google Drive link) → auto-starts 5h live stream\n"
     "• <b>Send Photo/Banner</b> (or reply <code>/thumb</code> to photo) → sets custom thumbnail\n"
     "• <b>Caption format:</b>\n"
     "  <code>Title: My Live Stream</code>\n"
-    "  <code>Description: Relaxing stream</code>\n"
-    "  <code>#lofi #chill repeat=2 duration=04:00</code>\n"
+    "  <code>Description: Smooth music stream</code>\n"
+    "  <code>#lofi #bhakti repeat=2 duration=05:00</code>\n"
     "• Reply <code>/live</code> or <code>/select</code> to an older video → switches active video\n"
     "• <code>/video #2</code> or <code>/video &lt;name&gt;</code> or <code>/video latest</code>\n"
-    "• <code>/set duration=04:00</code> (or <code>4h</code>, <code>90m</code>, <code>120s</code>)\n"
+    "• <code>/24x7 on</code> / <code>/24x7 off</code> → enable/disable 24/7 auto-relay every 5 hours\n"
+    "• <code>/restart</code> → restart live immediately with active video\n"
+    "• <code>/set duration=05:00</code> (or <code>5h</code>, <code>4h</code>, <code>90m</code>)\n"
     "• <code>/set repeat=2</code> (or <code>repeat=infinite</code>)\n"
     "• <code>/set channels=youtube</code> / <code>twitch</code> / <code>all</code>\n"
     "• <code>/set title=My Title</code> | <code>/set tags=#live,#yt</code>\n"
     "• <code>/set bitrate=3000k</code> | <code>/set copy=true</code>\n"
     "• <code>/thumb auto</code> → reset to auto video frame thumbnail\n"
-    "• <code>/pause</code> / <code>/resume</code> → skip or resume 6:00 PM IST runs"
+    "• <code>/pause</code> (or <code>/stop</code>) / <code>/resume</code> (or <code>/start</code>) → stop or resume 24/7 stream"
 )
 
 
@@ -472,6 +474,7 @@ def parse_telegram_commands(
 
     default_settings: dict[str, Any] = {
         "paused": False,
+        "continuous_24x7": True,
         "duration_seconds": None,
         "loops": None,
         "channels": None,
@@ -606,11 +609,17 @@ def parse_telegram_commands(
             tags = [t if t.startswith("#") else f"#{t}" for t in re.split(r"[\s,]+", arg) if t]
             settings["hashtags"] = tags
 
-        elif cmd == "/pause":
+        elif cmd in {"/pause", "/stop"}:
             settings["paused"] = True
 
-        elif cmd == "/resume":
+        elif cmd in {"/resume", "/start"}:
             settings["paused"] = False
+
+        elif cmd in {"/24x7", "/relay"}:
+            if not arg:
+                settings["continuous_24x7"] = True
+            else:
+                settings["continuous_24x7"] = parse_bool(arg, default=True)
 
         elif cmd == "/set" and arg:
             _apply_set_pairs(arg, settings)
@@ -716,6 +725,8 @@ def _apply_set_pairs(arg: str, settings: dict[str, Any]) -> None:
                 settings["preset"] = v.lower()
         elif k in {"pause", "paused"}:
             settings["paused"] = parse_bool(v)
+        elif k in {"24x7", "continuous", "continuous_24x7", "relay"}:
+            settings["continuous_24x7"] = parse_bool(v, default=True)
         elif k in {"aspect", "ratio"}:
             if v.lower() in {"16:9", "landscape", "original", "auto"}:
                 settings["aspect"] = v.lower()

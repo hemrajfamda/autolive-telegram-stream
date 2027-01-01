@@ -309,6 +309,27 @@ def resolve_runtime_config(
     dry_run = cli_dry_run or parse_bool(os.getenv("DRY_RUN"), default=False)
     test_notice = parse_bool(os.getenv("INPUT_TEST_NOTICE"), default=False)
 
+    env_continuous = (os.getenv("INPUT_CONTINUOUS_24X7") or "").strip()
+    if env_continuous:
+        continuous_24x7 = parse_bool(env_continuous, default=True)
+    elif tg_settings.get("continuous_24x7") is not None:
+        continuous_24x7 = bool(tg_settings.get("continuous_24x7"))
+    else:
+        continuous_24x7 = parse_bool(os.getenv("CONTINUOUS_24X7"), default=True)
+
+    # Ensure stream + setup/download never exceeds 330m (19800s), leaving 30m buffer for clean relay before GitHub's 6h kill
+    job_start_raw = (os.getenv("JOB_START_EPOCH") or "").strip()
+    if job_start_raw.isdigit() and not dry_run:
+        elapsed_job = max(0, int(time.time()) - int(job_start_raw))
+        max_safe_stream = max(60, 19800 - elapsed_job)
+        if duration_seconds > max_safe_stream:
+            print(
+                f"[stream] Adjusting duration from {format_duration(duration_seconds)} to "
+                f"{format_duration(max_safe_stream)} (job elapsed={format_duration(elapsed_job)}) "
+                "so 24/7 relay triggers safely before GitHub's 6h limit."
+            )
+            duration_seconds = max_safe_stream
+
     copy_codec = (
         bool(tg_settings["copy_codec"])
         if tg_settings.get("copy_codec") is not None
@@ -355,6 +376,7 @@ def resolve_runtime_config(
         "loops": loops,
         "dry_run": dry_run,
         "test_notice": test_notice,
+        "continuous_24x7": continuous_24x7,
         "copy_codec": copy_codec,
         "video_bitrate": video_bitrate,
         "preset": preset,
@@ -434,6 +456,7 @@ def run_stream(
     targets: list[StreamTarget] = cfg["targets"]
     dry_run: bool = cfg["dry_run"]
     test_notice: bool = cfg["test_notice"]
+    continuous_24x7: bool = cfg["continuous_24x7"]
     duration_seconds: int = cfg["duration_seconds"]
     loops: int | None = cfg["loops"]
     copy_codec: bool = cfg["copy_codec"]
@@ -504,6 +527,7 @@ def run_stream(
         thumbnail_path=thumb_path,
         test_notice=test_notice,
         dry_run=dry_run,
+        continuous_24x7=continuous_24x7,
     )
 
     stop_requested = False
@@ -829,6 +853,7 @@ def run_stream(
         targets=targets,
         test_notice=test_notice,
         dry_run=False,
+        continuous_24x7=continuous_24x7,
     )
     print(f"[stream] Stream finished. Total runtime: {format_duration(total_runtime)}")
     return 0

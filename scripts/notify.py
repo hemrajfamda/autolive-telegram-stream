@@ -179,6 +179,7 @@ def notify_started(
     thumbnail_path: Path | None = None,
     test_notice: bool = False,
     dry_run: bool = False,
+    continuous_24x7: bool = False,
 ) -> bool:
     if dry_run:
         prefix = "🧪 <b>DRY RUN — STREAM READY</b>"
@@ -213,7 +214,10 @@ def notify_started(
     details.append(f"🎯 <b>Selection:</b> {html.escape(selection_reason)}")
     details.append(f"🕒 <b>Started:</b> {html.escape(format_ist(start_dt))}")
     if not loops:
-        details.append(f"🏁 <b>Scheduled End:</b> {html.escape(format_ist(est_end_dt))}")
+        end_label = "Next 5h Relay At" if continuous_24x7 and not dry_run and not test_notice else "Scheduled End"
+        details.append(f"🏁 <b>{end_label}:</b> {html.escape(format_ist(est_end_dt))}")
+    if continuous_24x7 and not dry_run and not test_notice:
+        details.append("⏰ <b>24/7 Auto-Relay:</b> ON (auto-restarts next 5h stream when finished)")
 
     msg = "\n".join(details)
     if thumbnail_path and thumbnail_path.exists():
@@ -238,6 +242,7 @@ def notify_ended(
     targets: list[StreamTarget] | None = None,
     test_notice: bool = False,
     dry_run: bool = False,
+    continuous_24x7: bool = False,
 ) -> bool:
     if dry_run:
         header = "🧪 <b>DRY RUN COMPLETED</b>"
@@ -249,12 +254,16 @@ def notify_ended(
     links_line = ""
     if targets:
         links_line = f"\n🔗 <b>Streamed To:</b>\n{format_target_links_html(targets)}"
+    relay_line = ""
+    if continuous_24x7 and not dry_run and not test_notice:
+        relay_line = "\n🔁 <b>24/7 Auto-Relay:</b> Starting next 5h live stream automatically..."
     msg = (
         f"{header}\n"
         f"🎬 <b>Video:</b> <code>{html.escape(video_name)}</code>"
         f"{links_line}\n"
         f"⏱️ <b>Total Runtime:</b> {html.escape(format_duration(runtime_seconds))}\n"
         f"🕒 <b>Ended:</b> {html.escape(format_ist())}"
+        f"{relay_line}"
     )
     return send_telegram_message(msg)
 

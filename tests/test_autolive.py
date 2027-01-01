@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -18,11 +19,13 @@ from scripts.common import (
     sanitize_text,
 )
 from scripts.notify import _with_channel_tag, format_target_links_html
+from scripts.relay_next import should_relay_next
 from scripts.start_stream import (
     build_ffmpeg_command,
     build_flv_sender_command,
     resolve_runtime_config,
 )
+from scripts.watch_telegram import evaluate_channel_action
 
 
 class TestAutoLive(unittest.TestCase):
@@ -154,6 +157,84 @@ class TestAutoLive(unittest.TestCase):
             self.assertTrue(_with_channel_tag("Live started").startswith("<b>[Bhakti Channel]</b>\n"))
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(_with_channel_tag("Live started"), "Live started")
+
+    def test_24x7_commands_and_job_epoch_cap(self) -> None:
+        res = parse_telegram_commands(
+            [
+                {"id": 10, "text": "/24x7 off", "is_video": False, "is_image": False, "filename": "", "size": 0, "reply_to_msg_id": None, "is_bot": False},
+            ]
+        )
+        self.assertFalse(res["settings"]["continuous_24x7"])
+
+        res2 = parse_telegram_commands(
+            [
+                {"id": 11, "text": "/24x7 on", "is_video": False, "is_image": False, "filename": "", "size": 0, "reply_to_msg_id": None, "is_bot": False},
+            ],
+            initial_state=res,
+        )
+        self.assertTrue(res2["settings"]["continuous_24x7"])
+
+        now_epoch = int(time.time())
+        with patch.dict(
+            os.environ,
+            {
+                "JOB_START_EPOCH": str(now_epoch - 3600),
+                "STREAM_DURATION_SECONDS": "18000",
+                "YT_STREAM_KEY": "yt-key",
+            },
+            clear=True,
+        ):
+            cfg = resolve_runtime_config({})
+            self.assertLessEqual(cfg["duration_seconds"], 16205)
+            self.assertGreaterEqual(cfg["duration_seconds"], 16190)
+            self.assertTrue(cfg["continuous_24x7"])
+
+    def test_relay_next_and_watcher_decisions(self) -> None:
+        ok, _ = should_relay_next(meta={"paused": False, "settings": {"continuous_24x7": True}}, state={})
+        self.assertTrue(ok)
+
+        ok_off, _ = should_relay_next(meta={"paused": False}, state={}, input_continuous="false")
+        self.assertFalse(ok_off)
+
+        ok_paused, _ = should_relay_next(
+            meta={"paused": False},
+            state={},
+            latest_tg_settings={"paused": True, "continuous_24x7": True},
+        )
+        self.assertFalse(ok_paused)
+
+        # Idle channel with video starts 24/7 relay
+        d_idle = evaluate_channel_action(
+            channel_key="main",
+            resolved={"selected_video": {"message_id": 50}, "settings": {"paused": False, "continuous_24x7": True}},
+            channel_state={"selected_msg_id": 50},
+            watcher_channel_state={"last_dispatched_video_id": 50, "last_dispatch_ts": 0},
+            active_run_ids=[],
+            now_ts=10000.0,
+        )
+        self.assertEqual(d_idle["action"], "start_relay")
+
+        # Active run with brand-new video uploaded triggers restart_new_video
+        d_new = evaluate_channel_action(
+            channel_key="main",
+            resolved={"selected_video": {"message_id": 55}, "settings": {"paused": False, "continuous_24x7": True}},
+            channel_state={"selected_msg_id": 50},
+            watcher_channel_state={"initialized": True, "last_dispatched_video_id": 50, "last_dispatch_ts": 1000.0},
+            active_run_ids=[999],
+            now_ts=5000.0,
+        )
+        self.assertEqual(d_new["action"], "restart_new_video")
+
+        # Paused channel stays noop when idle
+        d_paused = evaluate_channel_action(
+            channel_key="bhakti",
+            resolved={"selected_video": {"message_id": 55}, "settings": {"paused": True, "continuous_24x7": True}},
+            channel_state={"selected_msg_id": 50},
+            watcher_channel_state={},
+            active_run_ids=[],
+            now_ts=5000.0,
+        )
+        self.assertEqual(d_paused["action"], "noop")
 
 
 if __name__ == "__main__":

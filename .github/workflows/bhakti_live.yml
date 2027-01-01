@@ -6,7 +6,7 @@ on:
     # GitHub Actions cron runs in UTC.
     # IST (Asia/Kolkata) = UTC + 5 hours 30 minutes
     #
-    # 6:00 PM IST daily -> '30 12 * * *' UTC (runs 5 hours: 6:00 PM -> 11:00 PM IST)
+    # 6:00 PM IST daily -> '30 12 * * *' UTC (backup daily trigger alongside 24/7 watcher)
     # =========================================================================
     - cron: '30 12 * * *'
 
@@ -27,6 +27,11 @@ on:
         required: false
         type: string
         default: ''
+      continuous_24x7:
+        description: '24/7 Auto-Relay: automatically start next 5h stream when this one ends'
+        required: false
+        type: boolean
+        default: true
       test_notice:
         description: 'Send explicit Test Live Stream notice to Bhakti Telegram group'
         required: false
@@ -38,15 +43,19 @@ on:
         type: boolean
         default: false
 
+permissions:
+  actions: write
+  contents: read
+
 concurrency:
   group: bhakti-live-stream
   cancel-in-progress: false
 
 jobs:
   bhakti_stream:
-    name: Run Bhakti Channel 5h Live Stream
+    name: Run Bhakti Channel 5h Live Stream (24/7 Relay)
     runs-on: ubuntu-latest
-    timeout-minutes: 345  # 5h 45m cap (supports ~30m download + full 5h stream inside 6h limit)
+    timeout-minutes: 350  # 5h 50m cap (supports download + 5h stream + next-relay handoff inside 6h limit)
 
     env:
       CHANNEL_TAG: '🙏 Bhakti Channel'
@@ -63,10 +72,14 @@ jobs:
       INPUT_CHANNELS: ${{ github.event.inputs.channels }}
       INPUT_LOOP_COUNT: ${{ github.event.inputs.loop_count }}
       INPUT_DURATION_SECONDS: ${{ github.event.inputs.duration_seconds }}
+      INPUT_CONTINUOUS_24X7: ${{ github.event.inputs.continuous_24x7 }}
       INPUT_TEST_NOTICE: ${{ github.event.inputs.test_notice || 'false' }}
       DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
 
     steps:
+      - name: Record job start timestamp
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -121,6 +134,12 @@ jobs:
           if [ ! -f .autolive_error_sent ]; then
             python scripts/notify.py --event error --message "Bhakti workflow failed unexpectedly. Logs: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           fi
+
+      - name: Trigger next 5h 24/7 Bhakti live relay
+        if: ${{ !cancelled() && github.event.inputs.dry_run != 'true' && github.event.inputs.test_notice != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/relay_next.py --workflow bhakti_live.yml --meta stream_meta.json --state state_bhakti.json
 
       - name: Cleanup temporary media files
         if: always()

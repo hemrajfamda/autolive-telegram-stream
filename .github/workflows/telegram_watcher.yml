@@ -1,0 +1,79 @@
+name: 24/7 Telegram Upload Watcher
+
+on:
+  schedule:
+    # Checks both Main and Bhakti Telegram groups every 5 minutes:
+    # - Starts live immediately whenever a new video upload finishes on Telegram
+    # - Keeps 24/7 5-hour live relay running without manual triggers
+    - cron: '*/5 * * * *'
+
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: telegram-watcher
+  cancel-in-progress: true
+
+jobs:
+  watch:
+    name: Watch Telegram Uploads & 24/7 Streams
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Restore Main channel state (read-only)
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: state.json
+          key: autolive-state-watcher-read
+          restore-keys: |
+            autolive-state-
+
+      - name: Restore Bhakti channel state (read-only)
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: state_bhakti.json
+          key: bhakti-state-watcher-read
+          restore-keys: |
+            bhakti-state-
+
+      - name: Restore Watcher state cache
+        uses: actions/cache/restore@v4
+        with:
+          path: watcher_state.json
+          key: watcher-state-${{ github.run_id }}
+          restore-keys: |
+            watcher-state-
+
+      - name: Install lightweight HTTP dependencies
+        run: pip install --no-cache-dir requests python-dotenv
+
+      - name: Check Telegram groups & trigger live workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN || secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID || secrets.TELEGRAM_CHAT_ID }}
+          BHAKTI_TG_BOT_TOKEN: ${{ secrets.BHAKTI_TG_BOT_TOKEN }}
+          BHAKTI_TG_CHAT_ID: ${{ secrets.BHAKTI_TG_CHAT_ID }}
+        run: python scripts/watch_telegram.py
+
+      - name: Save Watcher state cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: watcher_state.json
+          key: watcher-state-${{ github.run_id }}

@@ -6,10 +6,7 @@ on:
     # GitHub Actions cron runs in UTC.
     # IST (Asia/Kolkata) = UTC + 5 hours 30 minutes
     #
-    # 6:00 PM IST daily -> '30 12 * * *' UTC (runs 6:00 PM -> 10:00 PM IST)
-    # Other IST examples:
-    #   07:00 PM IST  ->  '30 13 * * *'
-    #   09:00 PM IST  ->  '30 15 * * *'
+    # 6:00 PM IST daily -> '30 12 * * *' UTC (backup daily trigger alongside 24/7 watcher)
     # =========================================================================
     - cron: '30 12 * * *'
 
@@ -21,15 +18,20 @@ on:
         type: string
         default: ''
       duration_seconds:
-        description: 'Stream duration in seconds or HH:MM (e.g. 120, 04:00, 4h). Leave blank for default (4h).'
+        description: 'Stream duration in seconds or HH:MM (default: 18000 = 5 hours).'
         required: false
         type: string
         default: ''
       loop_count:
-        description: 'Repeat count (e.g. 2). Leave blank for auto-loop filling the scheduled duration.'
+        description: 'Repeat count (e.g. 2). Leave blank for auto-loop filling 5 hours.'
         required: false
         type: string
         default: ''
+      continuous_24x7:
+        description: '24/7 Auto-Relay: automatically start next 5h stream when this one ends'
+        required: false
+        type: boolean
+        default: true
       test_notice:
         description: 'Send explicit YouTube Test Live Stream notice to Telegram'
         required: false
@@ -41,15 +43,19 @@ on:
         type: boolean
         default: false
 
+permissions:
+  actions: write
+  contents: read
+
 concurrency:
   group: auto-live-stream
   cancel-in-progress: false
 
 jobs:
   live_stream:
-    name: Run Scheduled Live Stream
+    name: Run 5h Live Stream (24/7 Relay)
     runs-on: ubuntu-latest
-    timeout-minutes: 330  # 5.5h job cap (supports up to 5h stream + setup buffer safely inside 6h limit)
+    timeout-minutes: 350  # 5h 50m cap (supports download + 5h stream + next-relay handoff inside 6h limit)
 
     env:
       TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN || secrets.TELEGRAM_BOT_TOKEN }}
@@ -61,13 +67,18 @@ jobs:
       YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
       YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
       YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+      STREAM_DURATION_SECONDS: '18000'
       INPUT_CHANNELS: ${{ github.event.inputs.channels }}
       INPUT_LOOP_COUNT: ${{ github.event.inputs.loop_count }}
       INPUT_DURATION_SECONDS: ${{ github.event.inputs.duration_seconds }}
+      INPUT_CONTINUOUS_24X7: ${{ github.event.inputs.continuous_24x7 }}
       INPUT_TEST_NOTICE: ${{ github.event.inputs.test_notice || 'false' }}
       DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
 
     steps:
+      - name: Record job start timestamp
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -112,7 +123,7 @@ jobs:
           path: state.json
           key: autolive-state-${{ github.run_id }}
 
-      - name: Start looped multistream
+      - name: Start 5h looped multistream
         id: stream
         run: python scripts/start_stream.py --input input_video.mp4 --meta stream_meta.json
 
@@ -122,6 +133,12 @@ jobs:
           if [ ! -f .autolive_error_sent ]; then
             python scripts/notify.py --event error --message "Workflow failed unexpectedly. Logs: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           fi
+
+      - name: Trigger next 5h 24/7 live relay
+        if: ${{ !cancelled() && github.event.inputs.dry_run != 'true' && github.event.inputs.test_notice != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/relay_next.py --workflow auto_live.yml --meta stream_meta.json --state state.json
 
       - name: Cleanup temporary media files
         if: always()

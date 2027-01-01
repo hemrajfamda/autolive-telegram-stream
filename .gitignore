@@ -19,5 +19,6 @@ thumbnail.jpg
 stream_meta.json
 state.json
 state_*.json
+watcher_state.json
 .autolive_error_sent
 *.log
