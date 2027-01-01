@@ -184,6 +184,8 @@ def build_ffmpeg_command(
         bufsize = _double_bitrate(video_bitrate)
         cmd.extend(
             [
+                "-r",
+                "30",
                 "-c:v",
                 "libx264",
                 "-preset",
@@ -202,6 +204,8 @@ def build_ffmpeg_command(
                 "60",
                 "-sc_threshold",
                 "0",
+                "-force_key_frames",
+                "expr:gte(t,n_forced*2)",
                 "-c:a",
                 "aac",
                 "-b:a",
@@ -216,18 +220,18 @@ def build_ffmpeg_command(
         return cmd
 
     if pipe_stdout:
-        cmd.extend(["-f", "flv", "pipe:1"])
+        cmd.extend(["-flvflags", "no_duration_filesize", "-f", "flv", "pipe:1"])
         return cmd
 
     if not targets:
         raise ValueError("No RTMP stream targets configured.")
 
     if len(targets) == 1:
-        cmd.extend(["-f", "flv", targets[0].url])
+        cmd.extend(["-flvflags", "no_duration_filesize", "-f", "flv", targets[0].url])
     else:
         if not copy_codec:
             cmd.extend(["-flags", "+global_header"])
-        tee_slaves = "|".join(f"[f=flv:onfail=ignore]{t.url}" for t in targets)
+        tee_slaves = "|".join(f"[f=flv:flvflags=no_duration_filesize:onfail=ignore]{t.url}" for t in targets)
         cmd.extend(["-f", "tee", tee_slaves])
 
     return cmd
@@ -252,10 +256,71 @@ def build_flv_sender_command(target: StreamTarget) -> list[str]:
         "0",
         "-c",
         "copy",
+        "-flvflags",
+        "no_duration_filesize",
         "-f",
         "flv",
         target.url,
     ]
+
+
+class FlvStreamParser:
+    """Incremental FLV byte-stream parser preserving header & sequence tags for zero-disruption sender reconnect."""
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+        self.flv_header: bytes = b""
+        self.meta_tag: bytes = b""
+        self.audio_seq_tag: bytes = b""
+        self.video_seq_tag: bytes = b""
+
+    @property
+    def init_bytes(self) -> bytes:
+        if not self.flv_header:
+            return b""
+        return self.flv_header + self.meta_tag + self.audio_seq_tag + self.video_seq_tag
+
+    @property
+    def has_sequence_headers(self) -> bool:
+        return bool(self.flv_header and self.video_seq_tag)
+
+    def feed(self, data: bytes) -> list[tuple[bytes, bool]]:
+        """Consume raw bytes and return [(flv_tag_bytes, is_video_keyframe), ...]."""
+        self._buf.extend(data)
+        tags: list[tuple[bytes, bool]] = []
+
+        if not self.flv_header:
+            if len(self._buf) < 13:
+                return tags
+            self.flv_header = bytes(self._buf[:13])
+            del self._buf[:13]
+
+        while len(self._buf) >= 11:
+            tag_type = self._buf[0]
+            data_size = int.from_bytes(self._buf[1:4], "big")
+            total_len = 11 + data_size + 4
+            if len(self._buf) < total_len:
+                break
+
+            tag_bytes = bytes(self._buf[:total_len])
+            del self._buf[:total_len]
+
+            payload = tag_bytes[11 : 11 + data_size]
+            is_keyframe = False
+
+            if tag_type == 18 and not self.meta_tag:
+                self.meta_tag = tag_bytes
+            elif tag_type == 8 and data_size >= 2 and (payload[0] >> 4) == 10 and payload[1] == 0:
+                self.audio_seq_tag = tag_bytes
+            elif tag_type == 9 and data_size >= 2 and (payload[0] & 0x0F) == 7:
+                if payload[1] == 0:
+                    self.video_seq_tag = tag_bytes
+                elif (payload[0] >> 4) == 1 and payload[1] == 1:
+                    is_keyframe = True
+
+            tags.append((tag_bytes, is_keyframe))
+
+        return tags
 
 
 def load_meta(meta_path: Path) -> dict[str, Any]:
@@ -610,10 +675,15 @@ def run_stream(
         )
         active_procs.append(encoder_proc)
 
-        workers: list[dict[str, Any]] = []
-        for target in targets:
+        flv_parser = FlvStreamParser()
+        header_dispatched = False
+        max_sender_drops = 10
+
+        def _spawn_sender(worker: dict[str, Any], is_retry: bool = False) -> None:
+            target: StreamTarget = worker["target"]
             scmd = build_flv_sender_command(target)
-            print(f"[stream] Starting native FLV sender -> {target.label}: {sanitize_text(' '.join(scmd), targets)}")
+            action_word = "Reconnecting" if is_retry else "Starting"
+            print(f"[stream] {action_word} native FLV sender -> {target.label}: {sanitize_text(' '.join(scmd), targets)}")
             sproc = subprocess.Popen(
                 scmd,
                 stdin=subprocess.PIPE,
@@ -622,48 +692,61 @@ def run_stream(
                 bufsize=0,
             )
             active_procs.append(sproc)
-            s_errors: deque[str] = deque(maxlen=15)
-            w: dict[str, Any] = {
-                "target": target,
-                "proc": sproc,
-                "queue": queue.Queue(maxsize=256),
-                "alive": True,
-                "errors": s_errors,
-                "notified_drop": False,
-            }
-            workers.append(w)
+            worker["proc"] = sproc
+            worker["queue"] = queue.Queue(maxsize=256)
+            worker["alive"] = True
 
-            def _read_sender_err(worker: dict[str, Any] = w) -> None:
-                lbl = worker["target"].label
-                assert worker["proc"].stderr is not None
-                reader = io.TextIOWrapper(worker["proc"].stderr, encoding="utf-8", errors="replace", newline=None)
+            def _read_sender_err(proc_ref: subprocess.Popen[Any] = sproc, w_ref: dict[str, Any] = worker) -> None:
+                lbl = w_ref["target"].label
+                assert proc_ref.stderr is not None
+                reader = io.TextIOWrapper(proc_ref.stderr, encoding="utf-8", errors="replace", newline=None)
                 for raw in reader:
                     line = sanitize_text(raw.rstrip(), targets)
                     if line:
-                        worker["errors"].append(line)
+                        w_ref["errors"].append(line)
                         print(f"[ffmpeg:{lbl}] {line}", flush=True)
 
-            def _write_sender_in(worker: dict[str, Any] = w) -> None:
-                q: queue.Queue[bytes | None] = worker["queue"]
-                sp: subprocess.Popen[Any] = worker["proc"]
-                assert sp.stdin is not None
+            def _write_sender_in(
+                proc_ref: subprocess.Popen[Any] = sproc,
+                q_ref: queue.Queue[bytes | None] = worker["queue"],
+                w_ref: dict[str, Any] = worker,
+            ) -> None:
+                assert proc_ref.stdin is not None
                 try:
                     while True:
-                        chunk = q.get()
-                        if chunk is None:
+                        item = q_ref.get()
+                        if item is None:
                             break
-                        sp.stdin.write(chunk)
-                        sp.stdin.flush()
+                        proc_ref.stdin.write(item)
+                        proc_ref.stdin.flush()
                 except (BrokenPipeError, OSError):
-                    worker["alive"] = False
+                    if w_ref["alive"]:
+                        w_ref["alive"] = False
+                        w_ref["drops"] += 1
+                        w_ref["next_retry"] = time.monotonic() + min(60, 10 * w_ref["drops"])
                 finally:
                     try:
-                        sp.stdin.close()
+                        proc_ref.stdin.close()
                     except OSError:
                         pass
 
             threading.Thread(target=_read_sender_err, daemon=True).start()
             threading.Thread(target=_write_sender_in, daemon=True).start()
+
+        workers: list[dict[str, Any]] = []
+        for target in targets:
+            w: dict[str, Any] = {
+                "target": target,
+                "proc": None,
+                "queue": queue.Queue(maxsize=256),
+                "alive": True,
+                "errors": deque(maxlen=15),
+                "drops": 0,
+                "next_retry": 0.0,
+                "notified_drop": False,
+            }
+            _spawn_sender(w, is_retry=False)
+            workers.append(w)
 
         def _read_encoder_err() -> None:
             nonlocal next_heartbeat
@@ -692,31 +775,84 @@ def run_stream(
             if not chunk:
                 break
 
+            parsed_tags = flv_parser.feed(chunk)
+            batch_chunks: list[bytes] = []
+            if not header_dispatched and flv_parser.flv_header:
+                batch_chunks.append(flv_parser.flv_header)
+                header_dispatched = True
+            for t_bytes, _is_kf in parsed_tags:
+                batch_chunks.append(t_bytes)
+            live_payload = b"".join(batch_chunks)
+
+            now_m = time.monotonic()
+            kf_idx = next((idx for idx, (_tb, is_kf) in enumerate(parsed_tags) if is_kf), None)
+
             alive_count = 0
+            retrying_count = 0
             for w in workers:
                 if not w["alive"]:
+                    can_retry = (
+                        w["drops"] <= max_sender_drops
+                        and flv_parser.has_sequence_headers
+                        and (deadline - now_m) > 30
+                    )
+                    if can_retry:
+                        retrying_count += 1
+                        if now_m >= w["next_retry"] and kf_idx is not None:
+                            try:
+                                if w["proc"] and w["proc"].poll() is None:
+                                    w["proc"].terminate()
+                            except OSError:
+                                pass
+                            _spawn_sender(w, is_retry=True)
+                            resume_payload = flv_parser.init_bytes + b"".join(
+                                tb for tb, _ in parsed_tags[kf_idx:]
+                            )
+                            try:
+                                w["queue"].put(resume_payload, timeout=5)
+                                w["notified_drop"] = False
+                                alive_count += 1
+                                retrying_count -= 1
+                            except queue.Full:
+                                w["alive"] = False
+                                w["drops"] += 1
+                                w["next_retry"] = now_m + min(60, 10 * w["drops"])
                     continue
+
                 if w["proc"].poll() is not None:
                     w["alive"] = False
+                    w["drops"] += 1
+                    w["next_retry"] = now_m + min(60, 10 * w["drops"])
+                    if w["drops"] <= max_sender_drops:
+                        retrying_count += 1
                     if not w["notified_drop"] and not stop_requested:
                         w["notified_drop"] = True
                         err_msg = " | ".join(list(w["errors"])[-3:]) or f"exit code {w['proc'].returncode}"
-                        print(f"[stream] WARNING: '{w['target'].label}' stopped early: {err_msg}")
-                        notify_warning(f"Target '{w['target'].label}' disconnected: {err_msg}")
+                        print(f"[stream] WARNING: '{w['target'].label}' stopped early (drop #{w['drops']}): {err_msg}")
+                        if w["drops"] in {1, 3, 6}:
+                            notify_warning(f"Target '{w['target'].label}' disconnected (auto-reconnecting): {err_msg}")
                     continue
-                try:
-                    w["queue"].put(chunk, timeout=5)
-                    alive_count += 1
-                except queue.Full:
-                    w["alive"] = False
-                    err_msg = " | ".join(list(w["errors"])[-3:]) or "RTMP buffer stalled"
-                    print(f"[stream] WARNING: '{w['target'].label}' stalled; closing stalled sender.")
-                    if not w["notified_drop"] and not stop_requested:
-                        w["notified_drop"] = True
-                        notify_warning(f"Target '{w['target'].label}' stalled and dropped: {err_msg}")
-                    w["proc"].terminate()
 
-            if alive_count == 0:
+                if live_payload:
+                    try:
+                        w["queue"].put(live_payload, timeout=5)
+                        alive_count += 1
+                    except queue.Full:
+                        w["alive"] = False
+                        w["drops"] += 1
+                        w["next_retry"] = now_m + min(60, 10 * w["drops"])
+                        if w["drops"] <= max_sender_drops:
+                            retrying_count += 1
+                        err_msg = " | ".join(list(w["errors"])[-3:]) or "RTMP buffer stalled"
+                        print(f"[stream] WARNING: '{w['target'].label}' stalled; closing stalled sender.")
+                        if not w["notified_drop"] and not stop_requested:
+                            w["notified_drop"] = True
+                            notify_warning(f"Target '{w['target'].label}' stalled (auto-reconnecting): {err_msg}")
+                        w["proc"].terminate()
+                else:
+                    alive_count += 1
+
+            if alive_count == 0 and retrying_count == 0:
                 print("[stream] All RTMP senders stopped; terminating encoder to reconnect...")
                 encoder_proc.terminate()
                 break
@@ -732,15 +868,16 @@ def run_stream(
 
         sender_rcs: list[int] = []
         for w in workers:
-            rc = w["proc"].wait()
-            sender_rcs.append(rc)
-            if rc != 0:
-                err_tail = " | ".join(list(w["errors"])[-3:])
-                if err_tail:
-                    recent_lines.append(f"{w['target'].label}: {err_tail}")
+            if w["proc"] is not None:
+                rc = w["proc"].wait()
+                sender_rcs.append(rc)
+                if rc != 0:
+                    err_tail = " | ".join(list(w["errors"])[-3:])
+                    if err_tail:
+                        recent_lines.append(f"{w['target'].label}: {err_tail}")
 
         active_procs.clear()
-        if all(rc != 0 for rc in sender_rcs):
+        if sender_rcs and all(rc != 0 for rc in sender_rcs):
             return sender_rcs[0] or 1
         return enc_rc
 

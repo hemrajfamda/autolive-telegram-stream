@@ -21,6 +21,7 @@ from scripts.common import (
 from scripts.notify import _with_channel_tag, format_target_links_html
 from scripts.relay_next import should_relay_next
 from scripts.start_stream import (
+    FlvStreamParser,
     build_ffmpeg_command,
     build_flv_sender_command,
     resolve_runtime_config,
@@ -235,6 +236,36 @@ class TestAutoLive(unittest.TestCase):
             now_ts=5000.0,
         )
         self.assertEqual(d_paused["action"], "noop")
+
+    def test_flv_parser_and_youtube_flags(self) -> None:
+        targets = parse_stream_targets(yt_stream_key="@MyCh=yt1", twitch_stream_key="tw=tw1")
+        cmd = build_ffmpeg_command(Path("input_video.mp4"), targets, 18000, pipe_stdout=True)
+        self.assertIn("-r", cmd)
+        self.assertIn("expr:gte(t,n_forced*2)", cmd)
+        self.assertIn("-flvflags", cmd)
+        self.assertIn("no_duration_filesize", cmd)
+
+        def make_tag(tag_type: int, payload: bytes) -> bytes:
+            header = bytes([tag_type]) + len(payload).to_bytes(3, "big") + b"\x00\x00\x00\x00\x00\x00\x00"
+            prev_sz = (11 + len(payload)).to_bytes(4, "big")
+            return header + payload + prev_sz
+
+        flv_hdr = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00"
+        meta = make_tag(18, b"\x02\x00\x0aonMetaData")
+        aud_seq = make_tag(8, b"\xaf\x00\x12\x10")
+        vid_seq = make_tag(9, b"\x17\x00\x00\x00\x00")
+        inter_frame = make_tag(9, b"\x27\x01\x00\x00\x00")
+        key_frame = make_tag(9, b"\x17\x01\x00\x00\x00")
+
+        parser = FlvStreamParser()
+        out1 = parser.feed(flv_hdr + meta + aud_seq + vid_seq[:5])
+        self.assertEqual(len(out1), 2)
+        self.assertFalse(parser.has_sequence_headers)
+
+        out2 = parser.feed(vid_seq[5:] + inter_frame + key_frame)
+        self.assertTrue(parser.has_sequence_headers)
+        self.assertEqual([kf for _, kf in out2], [False, False, True])
+        self.assertEqual(parser.init_bytes, flv_hdr + meta + aud_seq + vid_seq)
 
 
 if __name__ == "__main__":
