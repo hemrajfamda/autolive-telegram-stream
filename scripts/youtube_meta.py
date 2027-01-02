@@ -433,7 +433,9 @@ def apply_youtube_metadata(
             "reason": "YouTube OAuth secrets not set (stream runs via RTMP key)",
         }
 
-    eff_title = (title or "").strip() or DEFAULT_YT_TITLE
+    import re
+    clean_title = re.sub(r"^(?:/set\s+)?title\s*=\s*", "", (title or "").strip(), flags=re.IGNORECASE).strip()
+    eff_title = clean_title or DEFAULT_YT_TITLE
     eff_desc = (description or "").strip() or DEFAULT_YT_DESCRIPTION
     eff_tags = hashtags if hashtags else list(DEFAULT_YT_HASHTAGS)
     tags_line = " ".join(eff_tags)
