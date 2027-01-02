@@ -365,6 +365,7 @@ def extract_video_url_from_text(text: str) -> str | None:
         lower = url.lower()
         if (
             "drive.google.com" in lower
+            or "drive.usercontent.google.com" in lower
             or ".mp4" in lower
             or "dropbox.com" in lower
         ):

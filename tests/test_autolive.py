@@ -267,6 +267,15 @@ class TestAutoLive(unittest.TestCase):
         self.assertEqual([kf for _, kf in out2], [False, False, True])
         self.assertEqual(parser.init_bytes, flv_hdr + meta + aud_seq + vid_seq)
 
+    def test_google_drive_url_variants(self) -> None:
+        from scripts.fetch_video import _resolve_direct_url
+
+        u1 = "https://drive.google.com/file/u/0/d/1AbCdEfGhIjK_123/view?usp=drivesdk"
+        u2 = "https://drive.google.com/uc?export=download&id=1AbCdEfGhIjK_123"
+        self.assertEqual(extract_video_url_from_text(f"Check this {u1}"), u1)
+        self.assertEqual(_resolve_direct_url(u1), u2)
+        self.assertEqual(_resolve_direct_url(u2), u2)
+
 
 if __name__ == "__main__":
     unittest.main()

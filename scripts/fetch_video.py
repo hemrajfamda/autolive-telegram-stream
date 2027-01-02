@@ -339,7 +339,10 @@ def _download_telegram_file(
 
 def _resolve_direct_url(raw_url: str) -> str:
     # Convert Google Drive share URLs into direct download URLs
-    gdrive_match = re.search(r"drive\.google\.com/(?:file/d/|open\?id=|uc\?id=)([A-Za-z0-9_-]+)", raw_url)
+    gdrive_match = re.search(
+        r"drive\.(?:usercontent\.)?google\.com/(?:file/(?:u/\d+/)?d/|open\?[^#]*\bid=|uc\?[^#]*\bid=|download\?[^#]*\bid=)([A-Za-z0-9_-]+)",
+        raw_url,
+    )
     if gdrive_match:
         return f"https://drive.google.com/uc?export=download&id={gdrive_match.group(1)}"
     if "dropbox.com" in raw_url:
