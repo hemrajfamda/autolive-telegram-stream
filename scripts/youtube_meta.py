@@ -191,6 +191,18 @@ def diagnose_youtube_live() -> dict[str, Any]:
     access_token = _get_youtube_access_token(client_id, client_secret, refresh_token)
     headers = {"Authorization": f"Bearer {access_token}"}
 
+    granted_scopes: list[str] = []
+    try:
+        ti_resp = requests.get(
+            "https://oauth2.googleapis.com/tokeninfo",
+            params={"access_token": access_token},
+            timeout=15,
+        )
+        if ti_resp.ok:
+            granted_scopes = str(ti_resp.json().get("scope") or "").split()
+    except requests.RequestException:
+        pass
+
     ch_resp = requests.get(
         f"{YT_API_BASE}/channels",
         headers=headers,
@@ -198,6 +210,7 @@ def diagnose_youtube_live() -> dict[str, Any]:
         timeout=20,
     )
     channels = []
+    channels_error = None
     if ch_resp.ok:
         for ch in ch_resp.json().get("items") or []:
             sn = ch.get("snippet") or {}
@@ -206,6 +219,8 @@ def diagnose_youtube_live() -> dict[str, Any]:
                 "title": sn.get("title"),
                 "customUrl": sn.get("customUrl"),
             })
+    else:
+        channels_error = f"HTTP {ch_resp.status_code}: {ch_resp.text[:300]}"
 
     broadcasts: dict[str, list[dict[str, Any]]] = {}
     for b_status in ("active", "upcoming", "completed"):
@@ -263,7 +278,10 @@ def diagnose_youtube_live() -> dict[str, Any]:
 
     return {
         "ok": True,
+        "granted_scopes": granted_scopes,
+        "has_full_youtube_scope": "https://www.googleapis.com/auth/youtube" in granted_scopes,
         "channels": channels,
+        "channels_error": channels_error,
         "configured_yt_targets": configured_keys,
         "broadcasts": broadcasts,
         "streams": streams,
