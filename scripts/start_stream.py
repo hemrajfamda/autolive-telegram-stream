@@ -45,6 +45,7 @@ from scripts.notify import (  # noqa: E402
     notify_paused,
     notify_started,
     notify_warning,
+    send_telegram_message,
 )
 from scripts.youtube_meta import apply_youtube_metadata, extract_thumbnail  # noqa: E402
 
@@ -644,20 +645,34 @@ def run_stream(
     if has_youtube:
         def _sync_yt() -> None:
             nonlocal yt_meta_status
-            time.sleep(15)
-            if stop_requested:
-                return
-            res = apply_youtube_metadata(
-                title=title,
-                description=description,
-                hashtags=hashtags,
-                thumbnail_path=thumb_path,
-            )
-            yt_meta_status = (
-                f"Applied ({res.get('watch_url')})"
-                if res.get("applied")
-                else str(res.get("reason") or "Skipped")
-            )
+            for delay in (15, 20, 30):
+                time.sleep(delay)
+                if stop_requested:
+                    return
+                res = apply_youtube_metadata(
+                    title=title,
+                    description=description,
+                    hashtags=hashtags,
+                    thumbnail_path=thumb_path,
+                    auto_transition=True,
+                    notify_telegram=False,
+                )
+                if res.get("applied"):
+                    lc = res.get("life_cycle_status", "unknown")
+                    st = res.get("stream_status", "unknown")
+                    yt_meta_status = f"Applied ({res.get('watch_url')} · {lc}/{st})"
+                    if lc == "live" or delay == 30:
+                        send_telegram_message(
+                            "📺 <b>YOUTUBE LIVE VERIFIED</b>\n"
+                            f"🔗 <b>Watch Link:</b> {res.get('watch_url')}\n"
+                            f"📡 <b>Status:</b> <code>{lc}</code> (Ingest: <code>{st}</code>)\n"
+                            f"🖼️ <b>Thumbnail Updated:</b> {'Yes' if res.get('thumbnail_uploaded') else 'No'}"
+                        )
+                        return
+                else:
+                    yt_meta_status = str(res.get("reason") or "Skipped")
+                    if "OAuth secrets not set" in yt_meta_status:
+                        return
 
         threading.Thread(target=_sync_yt, daemon=True).start()
 

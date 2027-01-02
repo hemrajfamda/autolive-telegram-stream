@@ -26,7 +26,7 @@ VALID_X264_PRESETS = {
     "medium",
 }
 
-BOT_STATUS_PREFIXES = ("📥", "⏳", "🔴", "✅", "❌", "⏸️", "🧪", "⚠️", "💓", "📋", "🔁", "🚀", "⏰")
+BOT_STATUS_PREFIXES = ("📥", "⏳", "🔴", "✅", "❌", "⏸️", "🧪", "⚠️", "💓", "📋", "🔁", "🚀", "⏰", "📺")
 
 TELEGRAM_COMMANDS_HELP = (
     "📋 <b>AutoLive Telegram Commands</b>\n"

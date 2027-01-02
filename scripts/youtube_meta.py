@@ -1,13 +1,28 @@
-"""Thumbnail frame extraction (FFmpeg) and optional YouTube Data API v3 broadcast metadata updater."""
+"""Thumbnail frame extraction (FFmpeg) & YouTube Data API v3 broadcast sync, auto-live transition, & health check."""
 
 from __future__ import annotations
 
+import argparse
+import html
 import os
 import subprocess
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
 import requests
+from dotenv import load_dotenv
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from scripts.notify import send_telegram_message  # noqa: E402
+
+load_dotenv()
+
+YT_API_BASE = "https://www.googleapis.com/youtube/v3"
 
 
 def extract_thumbnail(
@@ -67,13 +82,69 @@ def _get_youtube_access_token(client_id: str, client_secret: str, refresh_token:
     return str(data["access_token"])
 
 
+def _find_target_broadcast(headers: dict[str, str]) -> dict[str, Any] | None:
+    """Return the active or most recent upcoming YouTube Live broadcast."""
+    for status in ("active", "upcoming"):
+        resp = requests.get(
+            f"{YT_API_BASE}/liveBroadcasts",
+            headers=headers,
+            params={
+                "part": "id,snippet,status,contentDetails",
+                "broadcastStatus": status,
+                "maxResults": 5,
+            },
+            timeout=20,
+        )
+        if resp.ok:
+            items = resp.json().get("items") or []
+            if items:
+                return dict(items[0])
+    return None
+
+
+def _fetch_stream_health(headers: dict[str, str], bound_stream_id: str | None) -> dict[str, str]:
+    if not bound_stream_id:
+        return {"stream_status": "unknown", "health_status": "unknown"}
+    resp = requests.get(
+        f"{YT_API_BASE}/liveStreams",
+        headers=headers,
+        params={"part": "id,status", "id": bound_stream_id},
+        timeout=20,
+    )
+    if not resp.ok:
+        return {"stream_status": "unknown", "health_status": "unknown"}
+    items = resp.json().get("items") or []
+    if not items:
+        return {"stream_status": "not_found", "health_status": "unknown"}
+    st = items[0].get("status") or {}
+    return {
+        "stream_status": str(st.get("streamStatus") or "unknown"),
+        "health_status": str((st.get("healthStatus") or {}).get("status") or "unknown"),
+    }
+
+
+def _transition_broadcast(headers: dict[str, str], broadcast_id: str, target_status: str) -> str | None:
+    resp = requests.post(
+        f"{YT_API_BASE}/liveBroadcasts/transition",
+        headers=headers,
+        params={"broadcastStatus": target_status, "id": broadcast_id, "part": "id,status"},
+        timeout=20,
+    )
+    if resp.ok:
+        return str((resp.json().get("status") or {}).get("lifeCycleStatus") or target_status)
+    print(f"[youtube-api] Transition to '{target_status}' note: {resp.text[:300]}")
+    return None
+
+
 def apply_youtube_metadata(
     title: str | None = None,
     description: str | None = None,
     hashtags: list[str] | None = None,
     thumbnail_path: Path | None = None,
+    auto_transition: bool = True,
+    notify_telegram: bool = False,
 ) -> dict[str, Any]:
-    """Update active/upcoming YouTube Live Broadcast title, description, tags, and thumbnail."""
+    """Check YouTube Live status, auto-transition to live if ready, update metadata/thumbnail, and report link."""
     client_id = (os.getenv("YOUTUBE_CLIENT_ID") or "").strip()
     client_secret = (os.getenv("YOUTUBE_CLIENT_SECRET") or "").strip()
     refresh_token = (os.getenv("YOUTUBE_REFRESH_TOKEN") or "").strip()
@@ -84,30 +155,11 @@ def apply_youtube_metadata(
             "reason": "YouTube OAuth secrets not set (stream runs via RTMP key)",
         }
 
-    if not (title or description or hashtags or (thumbnail_path and thumbnail_path.exists())):
-        return {
-            "applied": False,
-            "reason": "No custom title/description/thumbnail to update",
-        }
-
     try:
         access_token = _get_youtube_access_token(client_id, client_secret, refresh_token)
         headers = {"Authorization": f"Bearer {access_token}"}
 
-        broadcast = None
-        for status in ("active", "upcoming"):
-            resp = requests.get(
-                "https://www.googleapis.com/youtube/v3/liveBroadcasts",
-                headers=headers,
-                params={"part": "id,snippet,status", "broadcastStatus": status, "maxResults": 1},
-                timeout=20,
-            )
-            if resp.ok:
-                items = resp.json().get("items") or []
-                if items:
-                    broadcast = items[0]
-                    break
-
+        broadcast = _find_target_broadcast(headers)
         if not broadcast:
             return {
                 "applied": False,
@@ -116,6 +168,23 @@ def apply_youtube_metadata(
 
         broadcast_id = broadcast["id"]
         snippet = dict(broadcast.get("snippet") or {})
+        status_obj = dict(broadcast.get("status") or {})
+        life_cycle = str(status_obj.get("lifeCycleStatus") or "unknown")
+        bound_stream_id = (broadcast.get("contentDetails") or {}).get("boundStreamId")
+        health = _fetch_stream_health(headers, bound_stream_id)
+        stream_status = health["stream_status"]
+
+        # If ingest is active in YouTube Studio but Auto-Start was OFF, transition testing/ready -> live
+        if auto_transition and stream_status == "active" and life_cycle in {"ready", "testing"}:
+            if life_cycle == "ready":
+                new_lc = _transition_broadcast(headers, broadcast_id, "testing")
+                if new_lc:
+                    life_cycle = new_lc
+                    time.sleep(5)
+            if life_cycle in {"testing", "ready"}:
+                new_lc = _transition_broadcast(headers, broadcast_id, "live")
+                if new_lc:
+                    life_cycle = new_lc
 
         updated_text = False
         if title:
@@ -133,7 +202,7 @@ def apply_youtube_metadata(
 
         if updated_text:
             put_resp = requests.put(
-                "https://www.googleapis.com/youtube/v3/liveBroadcasts",
+                f"{YT_API_BASE}/liveBroadcasts",
                 headers={**headers, "Content-Type": "application/json"},
                 params={"part": "snippet"},
                 json={"id": broadcast_id, "snippet": snippet},
@@ -159,12 +228,56 @@ def apply_youtube_metadata(
             else:
                 print(f"[youtube-api] Warning: thumbnail upload failed: {thumb_resp.text}")
 
-        return {
+        watch_url = f"https://www.youtube.com/watch?v={broadcast_id}"
+        result = {
             "applied": True,
             "broadcast_id": broadcast_id,
-            "watch_url": f"https://www.youtube.com/watch?v={broadcast_id}",
+            "watch_url": watch_url,
+            "life_cycle_status": life_cycle,
+            "stream_status": stream_status,
+            "health_status": health["health_status"],
+            "title": snippet.get("title") or "",
             "thumbnail_uploaded": thumb_uploaded,
         }
+        print(
+            f"[youtube-api] Verified broadcast {broadcast_id}: lifecycle={life_cycle}, "
+            f"stream={stream_status}, health={health['health_status']}, url={watch_url}"
+        )
+
+        if notify_telegram:
+            send_telegram_message(
+                "📺 <b>YOUTUBE LIVE VERIFIED</b>\n"
+                f"🔗 <b>Watch Link:</b> {html.escape(watch_url)}\n"
+                f"📡 <b>Broadcast Status:</b> <code>{html.escape(life_cycle)}</code> "
+                f"(Ingest: <code>{html.escape(stream_status)}</code> / {html.escape(health['health_status'])})\n"
+                f"🏷️ <b>Title:</b> {html.escape(str(snippet.get('title') or '(Default)')[:90])}\n"
+                f"🖼️ <b>Thumbnail Updated:</b> {'Yes' if thumb_uploaded else 'No'}"
+            )
+        return result
     except Exception as exc:
-        print(f"[youtube-api] Warning: metadata update skipped ({exc})")
+        print(f"[youtube-api] Warning: metadata/status check skipped ({exc})")
         return {"applied": False, "reason": str(exc)}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Check/update YouTube Live broadcast via YouTube Data API v3.")
+    parser.add_argument("--check", action="store_true", help="Verify live broadcast & stream status")
+    parser.add_argument("--notify", action="store_true", help="Send verified link/status to Telegram")
+    parser.add_argument("--title", default=None, help="Optional broadcast title")
+    parser.add_argument("--desc", default=None, help="Optional broadcast description")
+    parser.add_argument("--thumb", default=None, help="Optional thumbnail path")
+    args = parser.parse_args()
+
+    res = apply_youtube_metadata(
+        title=args.title,
+        description=args.desc,
+        thumbnail_path=Path(args.thumb) if args.thumb else None,
+        auto_transition=True,
+        notify_telegram=args.notify,
+    )
+    print(res)
+    return 0 if res.get("applied") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

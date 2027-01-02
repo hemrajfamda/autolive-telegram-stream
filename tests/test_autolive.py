@@ -276,6 +276,47 @@ class TestAutoLive(unittest.TestCase):
         self.assertEqual(_resolve_direct_url(u1), u2)
         self.assertEqual(_resolve_direct_url(u2), u2)
 
+    def test_youtube_meta_auto_transition(self) -> None:
+        from unittest.mock import MagicMock
+        from scripts.youtube_meta import apply_youtube_metadata
+
+        token_resp = MagicMock(ok=True)
+        token_resp.json.return_value = {"access_token": "tok"}
+        bc_resp = MagicMock(ok=True)
+        bc_resp.json.return_value = {
+            "items": [
+                {
+                    "id": "vid123",
+                    "snippet": {"title": "Old", "description": ""},
+                    "status": {"lifeCycleStatus": "testing"},
+                    "contentDetails": {"boundStreamId": "st1"},
+                }
+            ]
+        }
+        stream_resp = MagicMock(ok=True)
+        stream_resp.json.return_value = {
+            "items": [{"status": {"streamStatus": "active", "healthStatus": {"status": "good"}}}]
+        }
+        trans_resp = MagicMock(ok=True)
+        trans_resp.json.return_value = {"status": {"lifeCycleStatus": "live"}}
+        put_resp = MagicMock(ok=True)
+
+        with patch.dict(
+            os.environ,
+            {
+                "YOUTUBE_CLIENT_ID": "cid",
+                "YOUTUBE_CLIENT_SECRET": "csec",
+                "YOUTUBE_REFRESH_TOKEN": "rtok",
+            },
+            clear=True,
+        ), patch("scripts.youtube_meta.requests.post", side_effect=[token_resp, trans_resp]), patch(
+            "scripts.youtube_meta.requests.get", side_effect=[bc_resp, stream_resp]
+        ), patch("scripts.youtube_meta.requests.put", return_value=put_resp):
+            res = apply_youtube_metadata(title="New Live Title", auto_transition=True)
+            self.assertTrue(res["applied"])
+            self.assertEqual(res["life_cycle_status"], "live")
+            self.assertEqual(res["watch_url"], "https://www.youtube.com/watch?v=vid123")
+
 
 if __name__ == "__main__":
     unittest.main()
