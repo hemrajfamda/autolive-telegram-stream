@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -91,8 +92,87 @@ def _get_youtube_access_token(client_id: str, client_secret: str, refresh_token:
     return str(data["access_token"])
 
 
-def _find_target_broadcast(headers: dict[str, str]) -> dict[str, Any] | None:
-    """Return the active or most recent upcoming YouTube Live broadcast."""
+def _find_matching_stream(headers: dict[str, str]) -> dict[str, Any] | None:
+    """Find the liveStream matching YT_STREAM_KEY (or any currently active liveStream)."""
+    yt_targets = parse_stream_targets(yt_stream_key=os.getenv("YT_STREAM_KEY") or os.getenv("STREAM_KEY"))
+    configured_tokens = {t.secret_token for t in yt_targets if t.secret_token}
+
+    resp = requests.get(
+        f"{YT_API_BASE}/liveStreams",
+        headers=headers,
+        params={"part": "id,snippet,cdn,status", "mine": "true", "maxResults": 10},
+        timeout=20,
+    )
+    if not resp.ok:
+        return None
+    streams = resp.json().get("items") or []
+    for s in streams:
+        ing_name = str(((s.get("cdn") or {}).get("ingestionInfo") or {}).get("streamName") or "")
+        if ing_name and ing_name in configured_tokens:
+            return dict(s)
+    for s in streams:
+        if (s.get("status") or {}).get("streamStatus") == "active":
+            return dict(s)
+    return None
+
+
+def _create_and_bind_broadcast(
+    headers: dict[str, str],
+    stream_id: str,
+    title: str,
+    description: str,
+) -> dict[str, Any] | None:
+    """Create a public YouTube Live broadcast with auto-start/stop and bind it to stream_id."""
+    start_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    create_payload = {
+        "snippet": {
+            "title": title[:100],
+            "description": description[:5000],
+            "scheduledStartTime": start_iso,
+        },
+        "status": {
+            "privacyStatus": "public",
+            "selfDeclaredMadeForKids": False,
+        },
+        "contentDetails": {
+            "enableAutoStart": True,
+            "enableAutoStop": True,
+            "monitorStream": {"enableMonitorStream": False},
+        },
+    }
+    create_resp = requests.post(
+        f"{YT_API_BASE}/liveBroadcasts",
+        headers={**headers, "Content-Type": "application/json"},
+        params={"part": "snippet,status,contentDetails"},
+        json=create_payload,
+        timeout=20,
+    )
+    if not create_resp.ok:
+        print(f"[youtube-api] Failed to create broadcast: {create_resp.text[:400]}")
+        return None
+
+    created = dict(create_resp.json())
+    broadcast_id = created["id"]
+    bind_resp = requests.post(
+        f"{YT_API_BASE}/liveBroadcasts/bind",
+        headers=headers,
+        params={"id": broadcast_id, "streamId": stream_id, "part": "id,snippet,status,contentDetails"},
+        timeout=20,
+    )
+    if not bind_resp.ok:
+        print(f"[youtube-api] Failed to bind broadcast {broadcast_id} to {stream_id}: {bind_resp.text[:400]}")
+        return created
+    print(f"[youtube-api] Created & bound public broadcast {broadcast_id} -> stream {stream_id}")
+    return dict(bind_resp.json())
+
+
+def _find_target_broadcast(
+    headers: dict[str, str],
+    eff_title: str = DEFAULT_YT_TITLE,
+    eff_description: str = DEFAULT_YT_DESCRIPTION,
+) -> dict[str, Any] | None:
+    """Return active/upcoming broadcast bound to our active stream, or create & bind one if missing."""
+    all_broadcasts: list[dict[str, Any]] = []
     for status in ("active", "upcoming"):
         resp = requests.get(
             f"{YT_API_BASE}/liveBroadcasts",
@@ -100,15 +180,25 @@ def _find_target_broadcast(headers: dict[str, str]) -> dict[str, Any] | None:
             params={
                 "part": "id,snippet,status,contentDetails",
                 "broadcastStatus": status,
-                "maxResults": 5,
+                "maxResults": 10,
             },
             timeout=20,
         )
         if resp.ok:
-            items = resp.json().get("items") or []
-            if items:
-                return dict(items[0])
-    return None
+            for item in resp.json().get("items") or []:
+                all_broadcasts.append(dict(item))
+
+    matching_stream = _find_matching_stream(headers)
+    if matching_stream:
+        target_stream_id = matching_stream["id"]
+        for bc in all_broadcasts:
+            if (bc.get("contentDetails") or {}).get("boundStreamId") == target_stream_id:
+                return bc
+        created = _create_and_bind_broadcast(headers, target_stream_id, eff_title, eff_description)
+        if created:
+            return created
+
+    return all_broadcasts[0] if all_broadcasts else None
 
 
 def _fetch_stream_health(headers: dict[str, str], bound_stream_id: str | None) -> dict[str, Any]:
@@ -307,11 +397,17 @@ def apply_youtube_metadata(
             "reason": "YouTube OAuth secrets not set (stream runs via RTMP key)",
         }
 
+    eff_title = (title or "").strip() or DEFAULT_YT_TITLE
+    eff_desc = (description or "").strip() or DEFAULT_YT_DESCRIPTION
+    eff_tags = hashtags if hashtags else list(DEFAULT_YT_HASHTAGS)
+    tags_line = " ".join(eff_tags)
+    full_desc = f"{eff_desc}\n\n{tags_line}" if tags_line and tags_line not in eff_desc else eff_desc
+
     try:
         access_token = _get_youtube_access_token(client_id, client_secret, refresh_token)
         headers = {"Authorization": f"Bearer {access_token}"}
 
-        broadcast = _find_target_broadcast(headers)
+        broadcast = _find_target_broadcast(headers, eff_title=eff_title, eff_description=full_desc)
         if not broadcast:
             return {
                 "applied": False,
@@ -341,16 +437,8 @@ def apply_youtube_metadata(
                 if new_lc:
                     life_cycle = new_lc
 
-        eff_title = (title or "").strip() or DEFAULT_YT_TITLE
-        eff_desc = (description or "").strip() or DEFAULT_YT_DESCRIPTION
-        eff_tags = hashtags if hashtags else list(DEFAULT_YT_HASHTAGS)
-
         snippet["title"] = eff_title[:100]
-        tags_line = " ".join(eff_tags)
-        if tags_line and tags_line not in eff_desc:
-            snippet["description"] = f"{eff_desc}\n\n{tags_line}"[:5000]
-        else:
-            snippet["description"] = eff_desc[:5000]
+        snippet["description"] = full_desc[:5000]
 
         put_resp = requests.put(
             f"{YT_API_BASE}/liveBroadcasts",

@@ -276,14 +276,14 @@ class TestAutoLive(unittest.TestCase):
         self.assertEqual(_resolve_direct_url(u1), u2)
         self.assertEqual(_resolve_direct_url(u2), u2)
 
-    def test_youtube_meta_auto_transition(self) -> None:
+    def test_youtube_meta_auto_transition_and_autobind(self) -> None:
         from unittest.mock import MagicMock
         from scripts.youtube_meta import apply_youtube_metadata
 
         token_resp = MagicMock(ok=True)
         token_resp.json.return_value = {"access_token": "tok"}
-        bc_resp = MagicMock(ok=True)
-        bc_resp.json.return_value = {
+        bc_active = MagicMock(ok=True)
+        bc_active.json.return_value = {
             "items": [
                 {
                     "id": "vid123",
@@ -293,9 +293,17 @@ class TestAutoLive(unittest.TestCase):
                 }
             ]
         }
-        stream_resp = MagicMock(ok=True)
-        stream_resp.json.return_value = {
-            "items": [{"status": {"streamStatus": "active", "healthStatus": {"status": "good"}}}]
+        bc_empty = MagicMock(ok=True)
+        bc_empty.json.return_value = {"items": []}
+        streams_list = MagicMock(ok=True)
+        streams_list.json.return_value = {
+            "items": [
+                {
+                    "id": "st1",
+                    "cdn": {"ingestionInfo": {"streamName": "key1"}},
+                    "status": {"streamStatus": "active", "healthStatus": {"status": "good"}},
+                }
+            ]
         }
         trans_resp = MagicMock(ok=True)
         trans_resp.json.return_value = {"status": {"lifeCycleStatus": "live"}}
@@ -307,15 +315,67 @@ class TestAutoLive(unittest.TestCase):
                 "YOUTUBE_CLIENT_ID": "cid",
                 "YOUTUBE_CLIENT_SECRET": "csec",
                 "YOUTUBE_REFRESH_TOKEN": "rtok",
+                "YT_STREAM_KEY": "key1",
             },
             clear=True,
         ), patch("scripts.youtube_meta.requests.post", side_effect=[token_resp, trans_resp]), patch(
-            "scripts.youtube_meta.requests.get", side_effect=[bc_resp, stream_resp]
+            "scripts.youtube_meta.requests.get", side_effect=[bc_active, bc_empty, streams_list, streams_list]
         ), patch("scripts.youtube_meta.requests.put", return_value=put_resp):
             res = apply_youtube_metadata(title="New Live Title", auto_transition=True)
             self.assertTrue(res["applied"])
             self.assertEqual(res["life_cycle_status"], "live")
             self.assertEqual(res["watch_url"], "https://www.youtube.com/watch?v=vid123")
+
+        # Test unbound active stream auto-creates and binds a public broadcast
+        created_bc = MagicMock(ok=True)
+        created_bc.json.return_value = {"id": "new_bc_99"}
+        bound_bc = MagicMock(ok=True)
+        bound_bc.json.return_value = {
+            "id": "new_bc_99",
+            "snippet": {"title": "24/7 Live", "description": ""},
+            "status": {"lifeCycleStatus": "ready"},
+            "contentDetails": {"boundStreamId": "st1", "enableAutoStart": True},
+        }
+        testing_resp = MagicMock(ok=True)
+        testing_resp.json.return_value = {"status": {"lifeCycleStatus": "testing"}}
+        live_resp = MagicMock(ok=True)
+        live_resp.json.return_value = {"status": {"lifeCycleStatus": "live"}}
+
+        with patch.dict(
+            os.environ,
+            {
+                "YOUTUBE_CLIENT_ID": "cid",
+                "YOUTUBE_CLIENT_SECRET": "csec",
+                "YOUTUBE_REFRESH_TOKEN": "rtok",
+                "YT_STREAM_KEY": "key1",
+            },
+            clear=True,
+        ), patch(
+            "scripts.youtube_meta.requests.post",
+            side_effect=[token_resp, created_bc, bound_bc, testing_resp, live_resp],
+        ), patch(
+            "scripts.youtube_meta.requests.get",
+            side_effect=[bc_empty, bc_empty, streams_list, streams_list],
+        ), patch("scripts.youtube_meta.requests.put", return_value=put_resp), patch(
+            "scripts.youtube_meta.time.sleep", return_value=None
+        ):
+            res2 = apply_youtube_metadata(auto_transition=True)
+            self.assertTrue(res2["applied"])
+            self.assertEqual(res2["broadcast_id"], "new_bc_99")
+            self.assertEqual(res2["life_cycle_status"], "live")
+
+    def test_vertical_1080x2340_scales_to_720x1280(self) -> None:
+        targets = parse_stream_targets(yt_stream_key="key1")
+        cmd = build_ffmpeg_command(
+            Path("input_video.mp4"),
+            targets,
+            18000,
+            source_width=1080,
+            source_height=2340,
+        )
+        self.assertIn("-vf", cmd)
+        vf_idx = cmd.index("-vf")
+        self.assertIn("720:1280", cmd[vf_idx + 1])
 
 
 if __name__ == "__main__":

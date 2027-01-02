@@ -52,7 +52,7 @@ from scripts.youtube_meta import apply_youtube_metadata, extract_thumbnail  # no
 load_dotenv()
 
 DEFAULT_VIDEO_BITRATE = "3000k"
-DEFAULT_PRESET = "veryfast"
+DEFAULT_PRESET = "superfast"
 MAX_CONSECUTIVE_FAILURES = 8
 HEARTBEAT_INTERVAL_SECONDS = 3600  # 1 hour
 
@@ -124,10 +124,13 @@ def build_ffmpeg_command(
     dry_run: bool = False,
     pipe_stdout: bool = False,
     pad_to_16_9: bool = False,
+    source_width: int = 0,
+    source_height: int = 0,
 ) -> list[str]:
     """Construct the FFmpeg encoder command.
 
-    Preserves source aspect ratio (16:9 horizontal or 9:16 vertical) without distortion.
+    Preserves source aspect ratio (16:9 horizontal or 9:16 vertical) without distortion,
+    and caps >720p inputs at standard 720p (720x1280 or 1280x720) to prevent CPU starvation.
     """
     stream_loop_val = str(max(0, int(loops) - 1)) if (loops is not None and loops >= 1) else "-1"
     cmd: list[str] = [
@@ -172,6 +175,23 @@ def build_ffmpeg_command(
             ]
         )
     else:
+        if not copy_codec and source_width > 0 and source_height > 0:
+            if source_height > source_width and (source_width > 720 or source_height > 1280):
+                cmd.extend(
+                    [
+                        "-vf",
+                        "scale=720:1280:force_original_aspect_ratio=decrease,"
+                        "pad=720:1280:(ow-iw)/2:(oh-ih)/2:black",
+                    ]
+                )
+            elif source_width >= source_height and (source_width > 1280 or source_height > 720):
+                cmd.extend(
+                    [
+                        "-vf",
+                        "scale=1280:720:force_original_aspect_ratio=decrease,"
+                        "pad=1280:720:(ow-iw)/2:(oh-ih)/2:black",
+                    ]
+                )
         cmd.extend(["-map", "0:v:0"])
 
     if need_silent_audio:
@@ -538,10 +558,12 @@ def run_stream(
         )
 
     probe_info = probe_media(input_path)
+    source_width = int(probe_info.get("width") or 0)
+    source_height = int(probe_info.get("height") or 0)
     has_audio = bool(probe_info["has_audio"])
     video_duration = float(probe_info.get("duration_seconds") or 0.0)
     resolution = str(probe_info.get("resolution") or "")
-    is_vertical = int(probe_info.get("height") or 0) > int(probe_info.get("width") or 0)
+    is_vertical = source_height > source_width
     pad_to_16_9 = is_vertical and cfg["aspect"] in {"16:9", "landscape"} and not copy_codec
 
     if not has_audio:
@@ -624,6 +646,8 @@ def run_stream(
             loops=loops,
             dry_run=True,
             pad_to_16_9=pad_to_16_9,
+            source_width=source_width,
+            source_height=source_height,
         )
         print("[stream] Running 3-second FFmpeg dry-run verification...")
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -639,16 +663,17 @@ def run_stream(
         print("[stream] Dry-run verification succeeded!")
         return 0
 
-    # Background YouTube Data API v3 metadata/thumbnail sync once RTMP broadcast becomes active
+    # Background YouTube Data API v3 broadcast bind, auto-live transition, metadata, & Telegram verify
     has_youtube = any(t.platform == "youtube" for t in targets)
     yt_meta_status = "Not a YouTube run"
     if has_youtube:
         def _sync_yt() -> None:
             nonlocal yt_meta_status
-            for delay in (15, 20, 30):
+            for idx, delay in enumerate((15, 25, 35, 45)):
                 time.sleep(delay)
                 if stop_requested:
                     return
+                is_last = idx == 3
                 res = apply_youtube_metadata(
                     title=title,
                     description=description,
@@ -661,12 +686,16 @@ def run_stream(
                     lc = res.get("life_cycle_status", "unknown")
                     st = res.get("stream_status", "unknown")
                     yt_meta_status = f"Applied ({res.get('watch_url')} · {lc}/{st})"
-                    if lc == "live" or delay == 30:
+                    if lc == "live" or is_last:
+                        issues = res.get("issues") or []
+                        issue_note = f"\n⚠️ <b>YouTube Note:</b> <code>{issues[0].get('reason', issues[0])}</code>" if issues else ""
                         send_telegram_message(
                             "📺 <b>YOUTUBE LIVE VERIFIED</b>\n"
                             f"🔗 <b>Watch Link:</b> {res.get('watch_url')}\n"
-                            f"📡 <b>Status:</b> <code>{lc}</code> (Ingest: <code>{st}</code>)\n"
+                            f"📡 <b>Status:</b> <code>{lc}</code> (Ingest: <code>{st}</code> / {res.get('health_status', 'unknown')})\n"
+                            f"🏷️ <b>Title:</b> {res.get('title') or '(Default)'}\n"
                             f"🖼️ <b>Thumbnail Updated:</b> {'Yes' if res.get('thumbnail_uploaded') else 'No'}"
+                            f"{issue_note}"
                         )
                         return
                 else:
@@ -915,6 +944,8 @@ def run_stream(
             dry_run=False,
             pipe_stdout=use_fanout,
             pad_to_16_9=pad_to_16_9,
+            source_width=source_width,
+            source_height=source_height,
         )
 
         sanitized_cmd = sanitize_text(" ".join(cmd), targets)
