@@ -173,20 +173,36 @@ def _find_target_broadcast(
 ) -> dict[str, Any] | None:
     """Return active/upcoming broadcast bound to our active stream, or create & bind one if missing."""
     all_broadcasts: list[dict[str, Any]] = []
-    for status in ("active", "upcoming"):
-        resp = requests.get(
-            f"{YT_API_BASE}/liveBroadcasts",
-            headers=headers,
-            params={
-                "part": "id,snippet,status,contentDetails",
-                "broadcastStatus": status,
-                "maxResults": 10,
-            },
-            timeout=20,
-        )
-        if resp.ok:
-            for item in resp.json().get("items") or []:
+    mine_resp = requests.get(
+        f"{YT_API_BASE}/liveBroadcasts",
+        headers=headers,
+        params={
+            "part": "id,snippet,status,contentDetails",
+            "mine": "true",
+            "maxResults": 15,
+        },
+        timeout=20,
+    )
+    if mine_resp.ok:
+        for item in mine_resp.json().get("items") or []:
+            lc = (item.get("status") or {}).get("lifeCycleStatus")
+            if lc in {"live", "liveStarting", "testing", "testStarting", "ready", "created"}:
                 all_broadcasts.append(dict(item))
+    else:
+        for status in ("active", "upcoming"):
+            resp = requests.get(
+                f"{YT_API_BASE}/liveBroadcasts",
+                headers=headers,
+                params={
+                    "part": "id,snippet,status,contentDetails",
+                    "broadcastStatus": status,
+                    "maxResults": 10,
+                },
+                timeout=20,
+            )
+            if resp.ok:
+                for item in resp.json().get("items") or []:
+                    all_broadcasts.append(dict(item))
 
     matching_stream = _find_matching_stream(headers)
     if matching_stream:
@@ -317,7 +333,7 @@ def diagnose_youtube_live() -> dict[str, Any]:
         r = requests.get(
             f"{YT_API_BASE}/liveBroadcasts",
             headers=headers,
-            params={"part": "id,snippet,status,contentDetails", "broadcastStatus": b_status, "maxResults": 3},
+            params={"part": "id,snippet,status,contentDetails", "broadcastStatus": b_status, "maxResults": 5},
             timeout=20,
         )
         if not r.ok:
@@ -339,6 +355,26 @@ def diagnose_youtube_live() -> dict[str, Any]:
                 "watch_url": f"https://www.youtube.com/watch?v={item.get('id')}",
             })
         broadcasts[b_status] = rows
+
+    mine_r = requests.get(
+        f"{YT_API_BASE}/liveBroadcasts",
+        headers=headers,
+        params={"part": "id,snippet,status,contentDetails", "mine": "true", "maxResults": 6},
+        timeout=20,
+    )
+    if mine_r.ok:
+        broadcasts["recent_mine"] = [
+            {
+                "id": item.get("id"),
+                "title": (item.get("snippet") or {}).get("title"),
+                "lifeCycleStatus": (item.get("status") or {}).get("lifeCycleStatus"),
+                "privacyStatus": (item.get("status") or {}).get("privacyStatus"),
+                "boundStreamId": (item.get("contentDetails") or {}).get("boundStreamId"),
+                "enableAutoStart": (item.get("contentDetails") or {}).get("enableAutoStart"),
+                "watch_url": f"https://www.youtube.com/watch?v={item.get('id')}",
+            }
+            for item in (mine_r.json().get("items") or [])
+        ]
 
     streams_resp = requests.get(
         f"{YT_API_BASE}/liveStreams",
@@ -418,16 +454,18 @@ def apply_youtube_metadata(
         snippet = dict(broadcast.get("snippet") or {})
         status_obj = dict(broadcast.get("status") or {})
         life_cycle = str(status_obj.get("lifeCycleStatus") or "unknown")
-        bound_stream_id = (broadcast.get("contentDetails") or {}).get("boundStreamId")
+        cd_obj = dict(broadcast.get("contentDetails") or {})
+        bound_stream_id = cd_obj.get("boundStreamId")
+        monitor_enabled = bool((cd_obj.get("monitorStream") or {}).get("enableMonitorStream", True))
         health = _fetch_stream_health(headers, bound_stream_id)
         stream_status = health["stream_status"]
 
         if life_cycle in {"ready", "created"}:
             _enable_auto_start_if_needed(headers, broadcast)
 
-        # If ingest is active in YouTube Studio but Auto-Start was OFF, transition testing/ready -> live
+        # If ingest is active in YouTube Studio, transition directly to live when monitorStream is off
         if auto_transition and stream_status == "active" and life_cycle in {"ready", "testing"}:
-            if life_cycle == "ready":
+            if life_cycle == "ready" and monitor_enabled:
                 new_lc = _transition_broadcast(headers, broadcast_id, "testing")
                 if new_lc:
                     life_cycle = new_lc

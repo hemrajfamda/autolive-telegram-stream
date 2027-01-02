@@ -319,7 +319,7 @@ class TestAutoLive(unittest.TestCase):
             },
             clear=True,
         ), patch("scripts.youtube_meta.requests.post", side_effect=[token_resp, trans_resp]), patch(
-            "scripts.youtube_meta.requests.get", side_effect=[bc_active, bc_empty, streams_list, streams_list]
+            "scripts.youtube_meta.requests.get", side_effect=[bc_active, streams_list, streams_list]
         ), patch("scripts.youtube_meta.requests.put", return_value=put_resp):
             res = apply_youtube_metadata(title="New Live Title", auto_transition=True)
             self.assertTrue(res["applied"])
@@ -334,10 +334,12 @@ class TestAutoLive(unittest.TestCase):
             "id": "new_bc_99",
             "snippet": {"title": "24/7 Live", "description": ""},
             "status": {"lifeCycleStatus": "ready"},
-            "contentDetails": {"boundStreamId": "st1", "enableAutoStart": True},
+            "contentDetails": {
+                "boundStreamId": "st1",
+                "enableAutoStart": True,
+                "monitorStream": {"enableMonitorStream": False},
+            },
         }
-        testing_resp = MagicMock(ok=True)
-        testing_resp.json.return_value = {"status": {"lifeCycleStatus": "testing"}}
         live_resp = MagicMock(ok=True)
         live_resp.json.return_value = {"status": {"lifeCycleStatus": "live"}}
 
@@ -352,10 +354,10 @@ class TestAutoLive(unittest.TestCase):
             clear=True,
         ), patch(
             "scripts.youtube_meta.requests.post",
-            side_effect=[token_resp, created_bc, bound_bc, testing_resp, live_resp],
+            side_effect=[token_resp, created_bc, bound_bc, live_resp],
         ), patch(
             "scripts.youtube_meta.requests.get",
-            side_effect=[bc_empty, bc_empty, streams_list, streams_list],
+            side_effect=[bc_empty, streams_list, streams_list],
         ), patch("scripts.youtube_meta.requests.put", return_value=put_resp), patch(
             "scripts.youtube_meta.time.sleep", return_value=None
         ):

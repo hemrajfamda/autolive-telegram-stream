@@ -51,8 +51,8 @@ from scripts.youtube_meta import apply_youtube_metadata, extract_thumbnail  # no
 
 load_dotenv()
 
-DEFAULT_VIDEO_BITRATE = "3000k"
-DEFAULT_PRESET = "superfast"
+DEFAULT_VIDEO_BITRATE = "2500k"
+DEFAULT_PRESET = "ultrafast"
 MAX_CONSECUTIVE_FAILURES = 8
 HEARTBEAT_INTERVAL_SECONDS = 3600  # 1 hour
 
@@ -227,6 +227,8 @@ def build_ffmpeg_command(
                 "0",
                 "-force_key_frames",
                 "expr:gte(t,n_forced*2)",
+                "-x264-params",
+                "nal-hrd=cbr",
                 "-c:a",
                 "aac",
                 "-b:a",
