@@ -1,9 +1,10 @@
-"""Thumbnail frame extraction (FFmpeg) & YouTube Data API v3 broadcast sync, auto-live transition, & health check."""
+"""Thumbnail frame extraction (FFmpeg) & YouTube Data API v3 broadcast sync, diagnostics, & auto-live."""
 
 from __future__ import annotations
 
 import argparse
 import html
+import json
 import os
 import subprocess
 import sys
@@ -18,11 +19,19 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from scripts.common import mask_token, parse_stream_targets  # noqa: E402
 from scripts.notify import send_telegram_message  # noqa: E402
 
 load_dotenv()
 
 YT_API_BASE = "https://www.googleapis.com/youtube/v3"
+
+DEFAULT_YT_TITLE = "24/7 Non-Stop Live Stream 🔴"
+DEFAULT_YT_DESCRIPTION = (
+    "Welcome to our 24/7 Non-Stop Live Stream!\n"
+    "Enjoy continuous live streaming — like, share, and subscribe!"
+)
+DEFAULT_YT_HASHTAGS = ["#live", "#livestream", "#24x7live", "#streaming", "#youtube"]
 
 
 def extract_thumbnail(
@@ -102,24 +111,28 @@ def _find_target_broadcast(headers: dict[str, str]) -> dict[str, Any] | None:
     return None
 
 
-def _fetch_stream_health(headers: dict[str, str], bound_stream_id: str | None) -> dict[str, str]:
+def _fetch_stream_health(headers: dict[str, str], bound_stream_id: str | None) -> dict[str, Any]:
     if not bound_stream_id:
-        return {"stream_status": "unknown", "health_status": "unknown"}
+        return {"stream_status": "unknown", "health_status": "unknown", "issues": []}
     resp = requests.get(
         f"{YT_API_BASE}/liveStreams",
         headers=headers,
-        params={"part": "id,status", "id": bound_stream_id},
+        params={"part": "id,status,cdn", "id": bound_stream_id},
         timeout=20,
     )
     if not resp.ok:
-        return {"stream_status": "unknown", "health_status": "unknown"}
+        return {"stream_status": "unknown", "health_status": "unknown", "issues": []}
     items = resp.json().get("items") or []
     if not items:
-        return {"stream_status": "not_found", "health_status": "unknown"}
+        return {"stream_status": "not_found", "health_status": "unknown", "issues": []}
     st = items[0].get("status") or {}
+    health_obj = st.get("healthStatus") or {}
+    ing = (items[0].get("cdn") or {}).get("ingestionInfo") or {}
     return {
         "stream_status": str(st.get("streamStatus") or "unknown"),
-        "health_status": str((st.get("healthStatus") or {}).get("status") or "unknown"),
+        "health_status": str(health_obj.get("status") or "unknown"),
+        "issues": health_obj.get("configurationIssues") or [],
+        "masked_stream_name": mask_token(str(ing.get("streamName") or "")),
     }
 
 
@@ -132,8 +145,129 @@ def _transition_broadcast(headers: dict[str, str], broadcast_id: str, target_sta
     )
     if resp.ok:
         return str((resp.json().get("status") or {}).get("lifeCycleStatus") or target_status)
-    print(f"[youtube-api] Transition to '{target_status}' note: {resp.text[:300]}")
+    print(f"[youtube-api] Transition to '{target_status}' failed/note: {resp.text[:400]}")
     return None
+
+
+def _enable_auto_start_if_needed(
+    headers: dict[str, str],
+    broadcast: dict[str, Any],
+) -> bool:
+    """Turn on enableAutoStart + enableAutoStop on upcoming broadcast if disabled."""
+    cd = dict(broadcast.get("contentDetails") or {})
+    if cd.get("enableAutoStart") is True:
+        return True
+    payload = {
+        "id": broadcast["id"],
+        "contentDetails": {
+            "enableAutoStart": True,
+            "enableAutoStop": True,
+            "monitorStream": cd.get("monitorStream") or {"enableMonitorStream": False},
+        },
+    }
+    resp = requests.put(
+        f"{YT_API_BASE}/liveBroadcasts",
+        headers={**headers, "Content-Type": "application/json"},
+        params={"part": "contentDetails"},
+        json=payload,
+        timeout=20,
+    )
+    if resp.ok:
+        print(f"[youtube-api] Enabled auto-start on broadcast {broadcast['id']}")
+        return True
+    print(f"[youtube-api] Could not enable auto-start on {broadcast['id']}: {resp.text[:300]}")
+    return False
+
+
+def diagnose_youtube_live() -> dict[str, Any]:
+    """Inspect full YouTube channel, broadcasts, and liveStreams state (keys masked)."""
+    client_id = (os.getenv("YOUTUBE_CLIENT_ID") or "").strip()
+    client_secret = (os.getenv("YOUTUBE_CLIENT_SECRET") or "").strip()
+    refresh_token = (os.getenv("YOUTUBE_REFRESH_TOKEN") or "").strip()
+
+    if not (client_id and client_secret and refresh_token):
+        return {"ok": False, "error": "Missing YOUTUBE_CLIENT_ID / YOUTUBE_CLIENT_SECRET / YOUTUBE_REFRESH_TOKEN"}
+
+    access_token = _get_youtube_access_token(client_id, client_secret, refresh_token)
+    headers = {"Authorization": f"Bearer {access_token}"}
+
+    ch_resp = requests.get(
+        f"{YT_API_BASE}/channels",
+        headers=headers,
+        params={"part": "id,snippet", "mine": "true"},
+        timeout=20,
+    )
+    channels = []
+    if ch_resp.ok:
+        for ch in ch_resp.json().get("items") or []:
+            sn = ch.get("snippet") or {}
+            channels.append({
+                "id": ch.get("id"),
+                "title": sn.get("title"),
+                "customUrl": sn.get("customUrl"),
+            })
+
+    broadcasts: dict[str, list[dict[str, Any]]] = {}
+    for b_status in ("active", "upcoming", "completed"):
+        r = requests.get(
+            f"{YT_API_BASE}/liveBroadcasts",
+            headers=headers,
+            params={"part": "id,snippet,status,contentDetails", "broadcastStatus": b_status, "maxResults": 3},
+            timeout=20,
+        )
+        if not r.ok:
+            broadcasts[b_status] = [{"error": f"HTTP {r.status_code}: {r.text[:300]}"}]
+            continue
+        rows = []
+        for item in r.json().get("items") or []:
+            sn = item.get("snippet") or {}
+            st = item.get("status") or {}
+            cd = item.get("contentDetails") or {}
+            rows.append({
+                "id": item.get("id"),
+                "title": sn.get("title"),
+                "lifeCycleStatus": st.get("lifeCycleStatus"),
+                "privacyStatus": st.get("privacyStatus"),
+                "boundStreamId": cd.get("boundStreamId"),
+                "enableAutoStart": cd.get("enableAutoStart"),
+                "enableAutoStop": cd.get("enableAutoStop"),
+                "watch_url": f"https://www.youtube.com/watch?v={item.get('id')}",
+            })
+        broadcasts[b_status] = rows
+
+    streams_resp = requests.get(
+        f"{YT_API_BASE}/liveStreams",
+        headers=headers,
+        params={"part": "id,snippet,cdn,status", "mine": "true", "maxResults": 10},
+        timeout=20,
+    )
+    streams = []
+    if streams_resp.ok:
+        for s in streams_resp.json().get("items") or []:
+            sn = s.get("snippet") or {}
+            st = s.get("status") or {}
+            ing = (s.get("cdn") or {}).get("ingestionInfo") or {}
+            streams.append({
+                "id": s.get("id"),
+                "title": sn.get("title"),
+                "masked_key": mask_token(str(ing.get("streamName") or "")),
+                "streamStatus": st.get("streamStatus"),
+                "healthStatus": (st.get("healthStatus") or {}).get("status"),
+                "issues": (st.get("healthStatus") or {}).get("configurationIssues") or [],
+            })
+    else:
+        streams = [{"error": f"HTTP {streams_resp.status_code}: {streams_resp.text[:300]}"}]
+
+    yt_targets = parse_stream_targets(yt_stream_key=os.getenv("YT_STREAM_KEY") or os.getenv("STREAM_KEY"))
+    configured_keys = [t.masked_url for t in yt_targets]
+
+    return {
+        "ok": True,
+        "channels": channels,
+        "configured_yt_targets": configured_keys,
+        "broadcasts": broadcasts,
+        "streams": streams,
+    }
 
 
 def apply_youtube_metadata(
@@ -174,6 +308,9 @@ def apply_youtube_metadata(
         health = _fetch_stream_health(headers, bound_stream_id)
         stream_status = health["stream_status"]
 
+        if life_cycle in {"ready", "created"}:
+            _enable_auto_start_if_needed(headers, broadcast)
+
         # If ingest is active in YouTube Studio but Auto-Start was OFF, transition testing/ready -> live
         if auto_transition and stream_status == "active" and life_cycle in {"ready", "testing"}:
             if life_cycle == "ready":
@@ -186,30 +323,26 @@ def apply_youtube_metadata(
                 if new_lc:
                     life_cycle = new_lc
 
-        updated_text = False
-        if title:
-            snippet["title"] = title[:100]
-            updated_text = True
+        eff_title = (title or "").strip() or DEFAULT_YT_TITLE
+        eff_desc = (description or "").strip() or DEFAULT_YT_DESCRIPTION
+        eff_tags = hashtags if hashtags else list(DEFAULT_YT_HASHTAGS)
 
-        if description or hashtags:
-            desc_parts = [description or snippet.get("description") or ""]
-            if hashtags:
-                tags_line = " ".join(hashtags)
-                if tags_line not in desc_parts[0]:
-                    desc_parts.append(tags_line)
-            snippet["description"] = "\n\n".join(p for p in desc_parts if p).strip()[:5000]
-            updated_text = True
+        snippet["title"] = eff_title[:100]
+        tags_line = " ".join(eff_tags)
+        if tags_line and tags_line not in eff_desc:
+            snippet["description"] = f"{eff_desc}\n\n{tags_line}"[:5000]
+        else:
+            snippet["description"] = eff_desc[:5000]
 
-        if updated_text:
-            put_resp = requests.put(
-                f"{YT_API_BASE}/liveBroadcasts",
-                headers={**headers, "Content-Type": "application/json"},
-                params={"part": "snippet"},
-                json={"id": broadcast_id, "snippet": snippet},
-                timeout=20,
-            )
-            if not put_resp.ok:
-                print(f"[youtube-api] Warning: broadcast metadata update failed: {put_resp.text}")
+        put_resp = requests.put(
+            f"{YT_API_BASE}/liveBroadcasts",
+            headers={**headers, "Content-Type": "application/json"},
+            params={"part": "snippet"},
+            json={"id": broadcast_id, "snippet": snippet},
+            timeout=20,
+        )
+        if not put_resp.ok:
+            print(f"[youtube-api] Warning: broadcast metadata update failed: {put_resp.text}")
 
         thumb_uploaded = False
         if thumbnail_path and thumbnail_path.exists():
@@ -236,6 +369,7 @@ def apply_youtube_metadata(
             "life_cycle_status": life_cycle,
             "stream_status": stream_status,
             "health_status": health["health_status"],
+            "issues": health.get("issues") or [],
             "title": snippet.get("title") or "",
             "thumbnail_uploaded": thumb_uploaded,
         }
@@ -245,13 +379,16 @@ def apply_youtube_metadata(
         )
 
         if notify_telegram:
+            issues = health.get("issues") or []
+            issues_line = f"\n⚠️ <b>YouTube Warning:</b> <code>{html.escape(str(issues[0]))}</code>" if issues else ""
             send_telegram_message(
                 "📺 <b>YOUTUBE LIVE VERIFIED</b>\n"
                 f"🔗 <b>Watch Link:</b> {html.escape(watch_url)}\n"
                 f"📡 <b>Broadcast Status:</b> <code>{html.escape(life_cycle)}</code> "
-                f"(Ingest: <code>{html.escape(stream_status)}</code> / {html.escape(health['health_status'])})\n"
+                f"(Ingest: <code>{html.escape(stream_status)}</code> / {html.escape(str(health['health_status']))})\n"
                 f"🏷️ <b>Title:</b> {html.escape(str(snippet.get('title') or '(Default)')[:90])}\n"
                 f"🖼️ <b>Thumbnail Updated:</b> {'Yes' if thumb_uploaded else 'No'}"
+                f"{issues_line}"
             )
         return result
     except Exception as exc:
@@ -261,12 +398,18 @@ def apply_youtube_metadata(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Check/update YouTube Live broadcast via YouTube Data API v3.")
-    parser.add_argument("--check", action="store_true", help="Verify live broadcast & stream status")
+    parser.add_argument("--diagnose", action="store_true", help="Print full YouTube live diagnostics (keys masked)")
+    parser.add_argument("--check", action="store_true", help="Verify & auto-transition live broadcast")
     parser.add_argument("--notify", action="store_true", help="Send verified link/status to Telegram")
     parser.add_argument("--title", default=None, help="Optional broadcast title")
     parser.add_argument("--desc", default=None, help="Optional broadcast description")
     parser.add_argument("--thumb", default=None, help="Optional thumbnail path")
     args = parser.parse_args()
+
+    if args.diagnose:
+        diag = diagnose_youtube_live()
+        print(json.dumps(diag, indent=2, ensure_ascii=False))
+        return 0 if diag.get("ok") else 1
 
     res = apply_youtube_metadata(
         title=args.title,
@@ -275,7 +418,7 @@ def main() -> int:
         auto_transition=True,
         notify_telegram=args.notify,
     )
-    print(res)
+    print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0 if res.get("applied") else 1
 
 

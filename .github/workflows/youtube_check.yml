@@ -1,0 +1,44 @@
+name: YouTube Live Diagnostics
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply_metadata:
+        description: 'Also auto-transition to live, apply title/hashtags, and post link to Telegram'
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  diagnose:
+    name: Inspect Main YouTube Channel Live State
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    env:
+      TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN || secrets.TELEGRAM_BOT_TOKEN }}
+      TG_CHAT_ID: ${{ secrets.TG_CHAT_ID || secrets.TELEGRAM_CHAT_ID }}
+      YT_STREAM_KEY: ${{ secrets.YT_STREAM_KEY || secrets.STREAM_KEY }}
+      YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+      YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+      YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install HTTP dependencies
+        run: pip install --no-cache-dir requests python-dotenv
+
+      - name: Run YouTube Live Diagnostics
+        run: python scripts/youtube_meta.py --diagnose
+
+      - name: Apply metadata & auto-go-live check
+        if: ${{ github.event.inputs.apply_metadata == 'true' }}
+        run: python scripts/youtube_meta.py --check --notify || true
